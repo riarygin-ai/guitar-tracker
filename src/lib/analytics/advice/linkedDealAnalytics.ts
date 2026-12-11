@@ -118,9 +118,20 @@ function daysBetween(fromDate: string, toDate: string): number | null {
  * happen for a validly-linked lead, but never assumed) simply doesn't
  * contribute to the median.
  */
-export function computeLinkedDealMetrics(
-  leads: LinkedDealLeadInput[],
+export interface ComputeLinkedDealMetricsOptions<T extends LinkedDealLeadInput> {
+  /**
+   * Population for the serious_plus_* fields. Default (the Business Coach
+   * packet, unchanged): legacy lead_quality SERIOUS/HIGH_INTENT. The MCP
+   * get_negotiation_analytics tool passes a peak_stage Negotiating+
+   * predicate instead and publishes those fields as negotiating_plus_*.
+   */
+  isNegotiatingPlus?: (lead: T) => boolean;
+}
+
+export function computeLinkedDealMetrics<T extends LinkedDealLeadInput>(
+  leads: T[],
   dealDateByDealId: Map<number, string>,
+  opts: ComputeLinkedDealMetricsOptions<T> = {},
 ): LinkedDealMetrics {
   const totalLeads = leads.length;
   const linked = leads.filter((l) => l.deal_id !== null);
@@ -131,7 +142,7 @@ export function computeLinkedDealMetrics(
   const completedLeads = completed.length;
   const completedWithDealId = completed.filter((l) => l.deal_id !== null).length;
 
-  const seriousPlus = leads.filter((l) => SERIOUS_PLUS_QUALITIES.has(l.lead_quality));
+  const seriousPlus = leads.filter(opts.isNegotiatingPlus ?? ((l) => SERIOUS_PLUS_QUALITIES.has(l.lead_quality)));
   const seriousPlusCount = seriousPlus.length;
   const seriousPlusWithDealId = seriousPlus.filter((l) => l.deal_id !== null).length;
 

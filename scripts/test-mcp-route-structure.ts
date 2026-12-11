@@ -56,22 +56,22 @@ function main() {
     contactName: strip(read('src', 'lib', 'leads', 'contactName.ts')),
   };
 
-  console.log('\n[A — exactly the fifteen intended tools: eleven read-only + two lead write tools + manage_listing + create_operation_draft]');
+  console.log('\n[A — exactly the sixteen intended tools: twelve read-only + two lead write tools + manage_listing + create_operation_draft]');
   {
     const toolNames = Array.from(route.matchAll(/registerTool\(\s*'([a-zA-Z0-9_]+)'/g)).map((m) => m[1]);
-    check('exactly fifteen tools registered (2026-12-10: + get_performance_patterns, get_listing_demand)', toolNames.length === 15, toolNames);
+    check('exactly sixteen tools registered (2026-12-10: + get_performance_patterns, get_listing_demand, get_negotiation_analytics)', toolNames.length === 16, toolNames);
     check(
-      'the fifteen tools are the eleven read-only tools plus record_lead_interaction, void_lead_event, manage_listing and create_operation_draft (no extra, no renamed)',
+      'the sixteen tools are the twelve read-only tools plus record_lead_interaction, void_lead_event, manage_listing and create_operation_draft (no extra, no renamed)',
       JSON.stringify([...toolNames].sort()) === JSON.stringify([
         'create_operation_draft', 'find_contact_history', 'get_deal_chain', 'get_inventory_analysis', 'get_item_context',
-        'get_lead_activity', 'get_leads', 'get_listing_demand', 'get_operation_context', 'get_operations_analysis', 'get_performance_patterns',
+        'get_lead_activity', 'get_leads', 'get_listing_demand', 'get_negotiation_analytics', 'get_operation_context', 'get_operations_analysis', 'get_performance_patterns',
         'manage_listing', 'record_lead_interaction', 'search_inventory', 'void_lead_event',
       ]),
       toolNames,
     );
     const block = (name: string) => { const i = route.indexOf(`registerTool(\n    '${name}'`); const j = route.indexOf('registerTool(', i + 10); return route.slice(i, j < 0 ? undefined : j); };
     const readOnly = toolNames.filter((n) => !['record_lead_interaction', 'void_lead_event', 'manage_listing', 'create_operation_draft'].includes(n));
-    check('the nine read tools are annotated readOnlyHint: true + destructiveHint: false', readOnly.every((n) => /readOnlyHint:\s*true/.test(block(n)) && /destructiveHint:\s*false/.test(block(n))), readOnly.filter((n) => !/readOnlyHint:\s*true/.test(block(n))));
+    check('the twelve read tools are annotated readOnlyHint: true + destructiveHint: false', readOnly.every((n) => /readOnlyHint:\s*true/.test(block(n)) && /destructiveHint:\s*false/.test(block(n))), readOnly.filter((n) => !/readOnlyHint:\s*true/.test(block(n))));
     check('record_lead_interaction: readOnlyHint false, destructiveHint false (append-only), idempotentHint true', /readOnlyHint:\s*false,\s*destructiveHint:\s*false,\s*idempotentHint:\s*true/.test(block('record_lead_interaction')));
     check('void_lead_event: readOnlyHint false, destructiveHint true, idempotentHint true', /readOnlyHint:\s*false,\s*destructiveHint:\s*true,\s*idempotentHint:\s*true/.test(block('void_lead_event')));
     check('exactly four tools are not read-only', (route.match(/readOnlyHint:\s*false/g) ?? []).length === 4);
@@ -223,6 +223,24 @@ function main() {
     check('get_listing_demand description forbids treating realized deals as conversion', /NOT lead-to-deal conversion/.test(ld));
     check('get_lead_activity and get_listing_demand descriptions point at each other (not merged)', /use get_listing_demand instead/.test(schemaOf('get_lead_activity')) && /Different from get_lead_activity/.test(ld));
     check('get_performance_patterns description: realized-only, not a recommendation', /REALIZED/.test(pp) && /never ' \+\s*'a recommendation|never a recommendation/.test(pp));
+  }
+
+  console.log('\n[C7 — get_negotiation_analytics (2026-12-10): RLS-scoped reads through the shared engines, evidence only]');
+  {
+    const svc = strip(read('src', 'lib', 'analytics', 'negotiationMcp.ts'));
+    const engine = strip(read('src', 'lib', 'analytics', 'negotiationAnalytics.ts'));
+    check('negotiationMcp: no RPC, no service_role/createClient/env, no app user id', !/\.rpc\(/.test(svc) && !/service_role|SERVICE_ROLE|createClient|process\.env|appUserId|p_target_user_id/.test(svc));
+    check('negotiationMcp: no mutation call', !/\.(insert|update|upsert|delete)\s*\(/.test(svc));
+    check('negotiationMcp: never filters by user_id (RLS is the boundary)', !/\.eq\(\s*'user_id'/.test(svc));
+    check('negotiationMcp reuses buildNegotiationAnalytics + computeLinkedDealMetrics + the RLS-scoped loader (no second engine)',
+      /buildNegotiationAnalytics\(/.test(svc) && /computeLinkedDealMetrics\(/.test(svc) && /loadNegotiationAnalyticsInputsForCurrentUser\(client\)/.test(svc));
+    check('negotiationMcp exposes no Coach source ids / packet helpers', !/['`](negotiation|linked_deal):|buildNegotiationSources|buildNegotiationCoachContext|buildLinkedDealAnalyticsContext/.test(svc));
+    check('Coach loader still filters by the resolved appUserId (service-client path unchanged)', /loadNegotiationAnalyticsInputs\(params: \{ client: SupabaseClient; appUserId: number \}\)/.test(engine) && /return loadInputs\(params\.client, params\.appUserId\)/.test(engine));
+    check('handler receives the request-scoped supabase client', /getNegotiationAnalyticsForUser\(supabase,/.test(route));
+    const start = route.indexOf("'get_negotiation_analytics'");
+    const block = route.slice(start, route.indexOf('annotations', start));
+    check('schema: from_date / to_date / channel / offer_type (CASH|TRADE|MIXED) only', /from_date:\s*z\.string/.test(block) && /to_date:\s*z\.string/.test(block) && /channel:\s*z\.array/.test(block) && /offer_type:\s*z\.array\(z\.enum\(NEGOTIATION_MCP_OFFER_TYPES\)\)/.test(block) && !/user|item_ids|lead_id/.test(block.slice(block.indexOf('inputSchema'))));
+    check('description: linkage coverage first, no conversion from other tools, no recommendations', /deal_linkage_coverage_pct/.test(block) && /never compute deals\/leads/.test(block) && /never a recommended counter/.test(block));
   }
 
   console.log('\n[E — no generic SQL/table/RPC-name tool surface]');

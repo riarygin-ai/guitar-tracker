@@ -944,20 +944,36 @@ const num = (v: unknown): number | null => (v == null ? null : Number(v));
  * appUserId) or a user client (RLS already scopes; the filter is harmless).
  */
 export async function loadNegotiationAnalyticsInputs(params: { client: SupabaseClient; appUserId: number }): Promise<NegotiationAnalyticsInputs> {
-  const { client, appUserId } = params;
+  return loadInputs(params.client, params.appUserId);
+}
+
+/**
+ * Same inputs, for a caller holding ONLY an authenticated (RLS-scoped)
+ * client — the MCP get_negotiation_analytics tool. No user id exists here:
+ * every table's own "select own" RLS policy is the isolation boundary.
+ * Never call this with a service-role client (it would read every user).
+ */
+export async function loadNegotiationAnalyticsInputsForCurrentUser(client: SupabaseClient): Promise<NegotiationAnalyticsInputs> {
+  return loadInputs(client, null);
+}
+
+async function loadInputs(client: SupabaseClient, appUserId: number | null): Promise<NegotiationAnalyticsInputs> {
+  // Service-client callers pass their resolved appUserId; RLS-scoped callers pass null (no filter needed).
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const own = (q: any): any => (appUserId == null ? q : q.eq('user_id', appUserId));
   const [leads, events, listings, history, channels] = await Promise.all([
-    selectAll<Record<string, unknown>>((f, t) => client.from('item_leads')
-      .select('id, inventory_item_id, deal_channel_id, first_contact_at, peak_stage, peak_stage_source, status, outcome_reason, offer_type, origin')
-      .eq('user_id', appUserId).order('id').range(f, t), 'item_leads'),
-    selectAll<Record<string, unknown>>((f, t) => client.from('lead_events')
-      .select('id, item_lead_id, event_type, direction, occurred_at, message_count, expects_reply, payload')
-      .eq('user_id', appUserId).is('voided_at', null).order('id').range(f, t), 'lead_events'),
-    selectAll<Record<string, unknown>>((f, t) => client.from('item_listings')
-      .select('id, inventory_item_id, deal_channel_id, status, asking_price, trade_enabled, listed_at, ended_at, created_at')
-      .eq('user_id', appUserId).order('id').range(f, t), 'item_listings'),
-    selectAll<Record<string, unknown>>((f, t) => client.from('item_listing_price_history')
-      .select('item_listing_id, old_asking_price, new_asking_price, old_trade_enabled, new_trade_enabled, changed_at')
-      .eq('user_id', appUserId).order('id').range(f, t), 'item_listing_price_history'),
+    selectAll<Record<string, unknown>>((f, t) => own(client.from('item_leads')
+      .select('id, inventory_item_id, deal_channel_id, first_contact_at, peak_stage, peak_stage_source, status, outcome_reason, offer_type, origin'))
+      .order('id').range(f, t), 'item_leads'),
+    selectAll<Record<string, unknown>>((f, t) => own(client.from('lead_events')
+      .select('id, item_lead_id, event_type, direction, occurred_at, message_count, expects_reply, payload'))
+      .is('voided_at', null).order('id').range(f, t), 'lead_events'),
+    selectAll<Record<string, unknown>>((f, t) => own(client.from('item_listings')
+      .select('id, inventory_item_id, deal_channel_id, status, asking_price, trade_enabled, listed_at, ended_at, created_at'))
+      .order('id').range(f, t), 'item_listings'),
+    selectAll<Record<string, unknown>>((f, t) => own(client.from('item_listing_price_history')
+      .select('item_listing_id, old_asking_price, new_asking_price, old_trade_enabled, new_trade_enabled, changed_at'))
+      .order('id').range(f, t), 'item_listing_price_history'),
     selectAll<{ id: number; name: string }>((f, t) => client.from('deal_channels').select('id, name').order('id').range(f, t), 'deal_channels'),
   ]);
 

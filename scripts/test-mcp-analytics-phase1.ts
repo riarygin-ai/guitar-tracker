@@ -406,8 +406,8 @@ async function main() {
     const list = await mcp(tokC, 'tools/list', {});
     const tools: Any[] = list.tools ?? [];
     const names = tools.map((t) => t.name).sort();
-    check('tools/list has 15 tools', names.length === 15, names);
-    for (const n of ['search_inventory', 'get_item_context', 'get_inventory_analysis', 'get_lead_activity', 'find_contact_history', 'get_leads', 'get_operations_analysis', 'get_operation_context', 'get_deal_chain', 'record_lead_interaction', 'void_lead_event', 'manage_listing', 'create_operation_draft', 'get_performance_patterns', 'get_listing_demand']) {
+    check('tools/list has 16 tools (phase 2 added get_negotiation_analytics)', names.length === 16, names);
+    for (const n of ['search_inventory', 'get_item_context', 'get_inventory_analysis', 'get_lead_activity', 'find_contact_history', 'get_leads', 'get_operations_analysis', 'get_operation_context', 'get_deal_chain', 'record_lead_interaction', 'void_lead_event', 'manage_listing', 'create_operation_draft', 'get_performance_patterns', 'get_listing_demand', 'get_negotiation_analytics']) {
       check(`tools/list contains ${n}`, names.includes(n));
     }
     const inv = tools.find((t) => t.name === 'get_inventory_analysis');

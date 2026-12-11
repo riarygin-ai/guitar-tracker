@@ -1,11 +1,12 @@
-// Remote MCP server for Guitar Tracker — exactly fifteen tools: eleven read-only
+// Remote MCP server for Guitar Tracker — exactly sixteen tools: twelve read-only
 // (search_inventory, get_item_context, get_inventory_analysis,
 // get_lead_activity, find_contact_history, get_leads, get_operations_analysis,
 // get_operation_context, get_deal_chain, and — MCP analytics phase 1,
 // 20261210000000 — get_performance_patterns (realized Pattern Discovery +
 // realized-performance Insights) and get_listing_demand (Listing Demand
 // Evidence); get_inventory_analysis also gained include_decision_evidence
-// (OIDS)), two lead WRITE tools
+// (OIDS); and get_negotiation_analytics (negotiation engine + verified
+// lead->deal linkage, RLS-scoped table reads)), two lead WRITE tools
 // (record_lead_interaction, void_lead_event — src/lib/leads/leadWriteService.ts,
 // writing only through the SECURITY DEFINER apply_lead_interaction RPC with the
 // caller's own identity) and one listing WRITE tool (manage_listing —
@@ -71,6 +72,7 @@ import { searchInventoryForUser, INVENTORY_SEARCH_MAX_RESULTS } from '@/lib/inve
 import { getInventoryAnalysisForUser } from '@/lib/analytics/inventoryAnalysisService';
 import { getPerformancePatternsForUser, PerformancePatternsServiceError, PERFORMANCE_PATTERN_FAMILIES } from '@/lib/analytics/performancePatternsService';
 import { getListingDemandForUser, ListingDemandMcpError } from '@/lib/analytics/listingDemandMcp';
+import { getNegotiationAnalyticsForUser, NegotiationMcpError, NEGOTIATION_MCP_OFFER_TYPES } from '@/lib/analytics/negotiationMcp';
 import { getLeadActivityForUser, LeadActivityServiceError } from '@/lib/analytics/leadActivityService';
 import { findContactHistoryForUser, ContactHistoryServiceError } from '@/lib/analytics/contactHistoryService';
 import { getOperationsAnalysisForUser, getOperationContextForUser, OperationsServiceError, OPERATION_TYPES } from '@/lib/analytics/operationsService';
@@ -296,7 +298,8 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         'filtered set, not just the page; page with offset/next_offset. Ordered by last_activity_date (latest real contact) ' +
         'then lead_id, newest first. legacy_notes only with include_notes: true (then complete, never truncated). No events: ' +
         "for one lead's full event history use get_item_context with lead_id + full_history. For demand trends / lifetime " +
-        'demand per open item use get_lead_activity; to look up one known person use find_contact_history.',
+        'demand per open item use get_lead_activity; to look up one known person use find_contact_history; for aggregate ' +
+        'negotiation funnel / outcome / counter / linked-deal evidence use get_negotiation_analytics.',
       inputSchema: z.object({
         item_ids: z.array(z.number().int().positive()).max(GET_LEADS_MAX_ITEM_IDS).optional().describe('Only leads on these inventory items (any item status).'),
         status: z.array(z.enum(LEAD_STATUSES)).optional().describe('Lifecycle status, OR within the list, e.g. ["OPEN", "AGREED"].'),
@@ -335,7 +338,8 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         'Sell/Trade, includes non-cash trade value) and sales_cash_received are the closest. Default ' +
         'period when both dates are omitted: the last 6 months ending today (same as the Operations ' +
         'screen default); the effective period is always returned. Filters combine with AND across ' +
-        'fields and OR within a field. Use get_operation_context(deal_id) for one operation in depth.',
+        'fields and OR within a field. Use get_operation_context(deal_id) for one operation in depth. Realized economics only — ' +
+        'never combine its deal counts with lead counts as a conversion rate (linked lead->deal evidence: get_negotiation_analytics).',
       inputSchema: z.object({
         from_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('YYYY-MM-DD, inclusive. If only to_date is given, defaults to 6 months before it.'),
         to_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('YYYY-MM-DD, inclusive. Defaults to today (America/Toronto).'),
@@ -460,7 +464,8 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         'with exposure over raw lead counts. Purpose-agnostic. realized_side_evidence (realized deal counts, incl. by ' +
         'recorded channel) is factual activity reported SIDE BY SIDE — it is NOT lead-to-deal conversion; never divide ' +
         'deals by leads or call it a conversion rate. Different from get_lead_activity (every lead by item link, no exposure ' +
-        'attribution) — do not add the two together. No buyer names or notes.',
+        'attribution) — do not add the two together. What happens AFTER leads arrive (negotiation funnel, outcomes, counters, ' +
+        'linked deals) is get_negotiation_analytics. No buyer names or notes.',
       inputSchema: z.object({
         end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('YYYY-MM-DD, inclusive end of the 7-day period and of the trend. Default today (America/Toronto); not in the future.'),
         trend_weeks: z.union([z.literal(4), z.literal(8), z.literal(12)]).optional().describe('Weekly trend length: 4 (default), 8 or 12.'),
@@ -474,6 +479,47 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
       } catch (err) {
         if (err instanceof ListingDemandMcpError) return { content: [{ type: 'text', text: err.message }], isError: true };
+        throw err;
+      }
+    },
+  );
+
+  server.registerTool(
+    'get_negotiation_analytics',
+    {
+      description:
+        'Aggregate, deterministic evidence about what happens AFTER leads enter the negotiation pipeline, plus genuine ' +
+        'lead->deal linkage. Use for "where do my negotiations drop off?", "how many leads get past inquiry / reach High ' +
+        'Intent?", "do CASH, TRADE and MIXED negotiations behave differently?", "which channels progress further?", "what ' +
+        'happens after I counter?", "are large counter gaps associated with worse outcomes?", "how many rounds are typical?", ' +
+        '"how long from first contact to a linked deal?", "is this month different from last month?". Returns: pipeline_entry ' +
+        '(every lead by highest stage reached), data_coverage (legacy snapshot vs complete event history), funnel and outcomes ' +
+        '(Negotiating+ = NEGOTIATING/HIGH_INTENT/CONVERTED; current status kept separate from highest stage), by_offer_type, ' +
+        'by_channel, rounds, counter_behavior, counter_size (cash-only value-gap buckets), ask_context, period_comparison ' +
+        '(default: lifetime analysis + current month to date vs previous month; with from_date/to_date: that first-contact ' +
+        'window vs the preceding equal window; partial periods flagged) and linked_deal_evidence (deal_linkage_coverage_pct ' +
+        'FIRST, then linked_deal_rate / negotiating_plus_linked_deal_rate / offer_lead_linked_deal_rate with denominators, ' +
+        'first-contact->linked-deal days, by channel and offer type). Every rate carries count, sample_size and ' +
+        'evidence_strength (insufficient <10, low 10-29, moderate 30-99, stronger 100+). Descriptive history and ' +
+        'association only: never a probability, never a recommended counter, price, response or item. Linked rates come ' +
+        'only from item_leads.deal_id -> your deals; never compute deals/leads from other tools as conversion. Related: ' +
+        'get_listing_demand (response vs listing exposure), get_lead_activity (lead activity per open item), get_leads (raw ' +
+        'lead rows / active negotiations), get_operations_analysis (realized economics) — complementary, never add their ' +
+        'metrics together. Aggregates only: no buyer names, notes or individual events.',
+      inputSchema: z.object({
+        from_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('YYYY-MM-DD, inclusive: analyse leads whose FIRST CONTACT falls in the window. Omit for lifetime.'),
+        to_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('YYYY-MM-DD, inclusive. Requires from_date. Default/cap: today (America/Toronto).'),
+        channel: z.array(z.string().trim().min(1).max(100)).optional().describe('Only leads on these canonical channels: Marketplace, Kijiji, Reverb, Regular Buyer/Seller, Other.'),
+        offer_type: z.array(z.enum(NEGOTIATION_MCP_OFFER_TYPES)).optional().describe('Only leads whose structured offer type is one of these.'),
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const result = await getNegotiationAnalyticsForUser(supabase, args);
+        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      } catch (err) {
+        if (err instanceof NegotiationMcpError) return { content: [{ type: 'text', text: err.message }], isError: true };
         throw err;
       }
     },

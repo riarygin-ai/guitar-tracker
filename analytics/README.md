@@ -1436,6 +1436,18 @@ evidence.
 Tests: `scripts/test-mcp-analytics-phase1.ts` (real MCP route end-to-end,
 SQL parity, isolation) and `scripts/test-mcp-route-structure.ts`.
 
+### Phase 2 — `get_negotiation_analytics` (no migration)
+
+`src/lib/analytics/negotiationMcp.ts`: `buildNegotiationAnalytics`
+(unchanged engine; inputs via `loadNegotiationAnalyticsInputsForCurrentUser`,
+the Coach loader's five bulk reads through the caller's RLS-scoped client)
++ `computeLinkedDealMetrics` (unchanged; called with a `peak_stage`
+Negotiating+ predicate — the Coach default still uses legacy `lead_quality`
+Serious+, byte-identical). Deal links count only when `deal_id` resolves to
+one of the caller's own deals. Default: lifetime + current month to date vs
+previous month; `from_date`/`to_date` = first-contact cohort vs the
+preceding equal window. Tests: `scripts/test-mcp-negotiation-analytics.ts`.
+
 ## Conventions
 
 - One file per analysis, numbered (`01_`, `02_`, ...) in the order they were

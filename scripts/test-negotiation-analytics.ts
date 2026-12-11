@@ -357,7 +357,10 @@ const T = (d: string, h = 12) => `2026-10-${d}T${String(h).padStart(2, '0')}:00:
     check('prompt: suppressed/weak evidence never a finding; fact → pattern → interpretation → recommendation', /never build a finding on anything listed in suppressed/.test(NEGOTIATION_SEMANTICS) && /Fact, pattern, interpretation, recommendation/.test(NEGOTIATION_SEMANTICS));
     check('prompt: no exact counter price; trade not "bad"; at most one card, never crowding out inventory', /Never prescribe an exact counter price/.test(NEGOTIATION_SEMANTICS) && /not by itself evidence that trade is bad/.test(NEGOTIATION_SEMANTICS) && /at most one card/.test(NEGOTIATION_SEMANTICS));
     check('generateAdvice enriches with negotiation but never blocks on it', /let negotiation: NegotiationCoachContext \| null = null;\s*try \{\s*negotiation = await loadNegotiationCoachContext\(/.test(read('src', 'lib', 'analytics', 'advice', 'generateAdvice.ts')));
-    check('no MCP negotiation tool was added', !/registerTool\(\s*'[a-z_]*negotiat/i.test(read('src', 'app', 'api', 'mcp', '[[...path]]', 'route.ts')));
+    // 2026-12-10: the MCP tool now exists (get_negotiation_analytics) — it must reuse THIS engine, never a copy.
+    const mcpRoute = read('src', 'app', 'api', 'mcp', '[[...path]]', 'route.ts');
+    const negMcp = read('src', 'lib', 'analytics', 'negotiationMcp.ts');
+    check('exactly one MCP negotiation tool (get_negotiation_analytics), served by the shared engine', (mcpRoute.match(/registerTool\(\s*'[a-z_]*negotiat/gi) ?? []).length === 1 && /registerTool\(\s*'get_negotiation_analytics'/.test(mcpRoute) && /buildNegotiationAnalytics\(/.test(negMcp) && !/function countersForLead|function evidenceStrength/.test(negMcp));
     const ctxEmpty = buildNegotiationCoachContext(buildNegotiationAnalytics(inputs([])), null, '2026-10-28');
     check('no data → only the coverage source (nothing to cite)', buildNegotiationSources(ctxEmpty).map((s) => s.source_id).join() === 'negotiation:coverage' && ctxEmpty.funnel === null);
   }
