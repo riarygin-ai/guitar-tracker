@@ -1399,6 +1399,43 @@ all remain independently callable.
 See `analytics/sql/25_shared_calendar_cohort_correction_v2_10.sql` and
 `analytics/SEMANTIC_CONTRACT.md` section 33 for the full contract.
 
+> Documentation gap (known): this README and `SEMANTIC_CONTRACT.md` stop at
+> v2.10. v2.11 (per-platform listing-to-exit timing), v2.12 (Hybrid
+> comparable-DOM codes), v2.13 (Pattern Discovery evidence), the Insights
+> Engine (v1.8) and Pattern Discovery (engine 1.0) are documented in their
+> own migration headers and source modules only.
+
+## MCP analytics phase 1 (2026-12-10, migration 20261210000000)
+
+The deterministic layers above are now readable by ChatGPT through MCP —
+evidence only, no Coach prompt/advice logic, no new analytics semantics.
+Business Coach is unchanged.
+
+| MCP surface | Reuses | Freshness |
+|---|---|---|
+| `get_inventory_analysis` + `include_decision_evidence` (default false) | Listing Evidence **v1.1** (`build_listing_evidence_v1_1`) = v1.0 verbatim, with OIDS read once from `_build_open_inventory_decision_evidence_v2_12` (v2.1 builder + v2.2 correction + v2.12 enrichment, byte-identical to v2_13's section). Projection: `src/lib/analytics/openInventoryDecisionEvidence.ts` | on demand |
+| `get_performance_patterns` | `_build_pattern_discovery_evidence_v2_13` + `runPatternDiscovery`; the 7 realized-performance Insights rules via `_build_performance_findings_evidence_v2_13` (target-user sections, byte-identical to v2_13) + `selectFindings` | on demand |
+| `get_listing_demand` | `build_listing_demand_evidence_v1_1` (renamed to Negotiating+/High Intent+; realized deals as side evidence) | on demand |
+
+Self-scoped SECURITY DEFINER wrappers (identity only from
+`get_app_user_id()`): `build_listing_evidence_v1_1_for_current_user`,
+`pattern_discovery_evidence_v2_13_for_current_user`,
+`performance_findings_evidence_v2_13_for_current_user`,
+`build_listing_demand_evidence_v1_1_for_current_user`.
+
+Not exposed (Coach-internal): `recommended_action_code` / `priority_profile`
+(Business/Hybrid priority rules), Coach `source_id`s, prompt text,
+headline/summary prose, `evidence_refs`.
+
+Version convention reminder: Insights `SOURCE_ANALYTICS_VERSION` stays
+`2.12` on purpose — it tracks the last Analytics version that changed
+evidence the Insights Engine reads (asserted by
+`scripts/test-analytics-runner.ts`); v2.13 only added Pattern Discovery
+evidence.
+
+Tests: `scripts/test-mcp-analytics-phase1.ts` (real MCP route end-to-end,
+SQL parity, isolation) and `scripts/test-mcp-route-structure.ts`.
+
 ## Conventions
 
 - One file per analysis, numbered (`01_`, `02_`, ...) in the order they were

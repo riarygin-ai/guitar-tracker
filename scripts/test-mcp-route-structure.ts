@@ -56,15 +56,16 @@ function main() {
     contactName: strip(read('src', 'lib', 'leads', 'contactName.ts')),
   };
 
-  console.log('\n[A — exactly the thirteen intended tools: nine read-only + two lead write tools + manage_listing + create_operation_draft]');
+  console.log('\n[A — exactly the fifteen intended tools: eleven read-only + two lead write tools + manage_listing + create_operation_draft]');
   {
     const toolNames = Array.from(route.matchAll(/registerTool\(\s*'([a-zA-Z0-9_]+)'/g)).map((m) => m[1]);
-    check('exactly thirteen tools registered', toolNames.length === 13, toolNames);
+    check('exactly fifteen tools registered (2026-12-10: + get_performance_patterns, get_listing_demand)', toolNames.length === 15, toolNames);
     check(
-      'the thirteen tools are the nine read-only tools plus record_lead_interaction, void_lead_event, manage_listing and create_operation_draft (no extra, no renamed)',
+      'the fifteen tools are the eleven read-only tools plus record_lead_interaction, void_lead_event, manage_listing and create_operation_draft (no extra, no renamed)',
       JSON.stringify([...toolNames].sort()) === JSON.stringify([
         'create_operation_draft', 'find_contact_history', 'get_deal_chain', 'get_inventory_analysis', 'get_item_context',
-        'get_lead_activity', 'get_leads', 'get_operation_context', 'get_operations_analysis', 'manage_listing', 'record_lead_interaction', 'search_inventory', 'void_lead_event',
+        'get_lead_activity', 'get_leads', 'get_listing_demand', 'get_operation_context', 'get_operations_analysis', 'get_performance_patterns',
+        'manage_listing', 'record_lead_interaction', 'search_inventory', 'void_lead_event',
       ]),
       toolNames,
     );
@@ -115,7 +116,7 @@ function main() {
     check('at least one RPC call found in the two new services', rpcCalls.length >= 2, rpcCalls);
     check(
       'every RPC call is one of the two self-scoped "_for_current_user" wrappers — never the original service_role-only functions with a parameter',
-      rpcCalls.every((name) => name === 'build_listing_evidence_v1_0_for_current_user' || name === 'listing_demand_item_activity_v1_0_for_current_user'),
+      rpcCalls.every((name) => name === 'build_listing_evidence_v1_0_for_current_user' || name === 'build_listing_evidence_v1_1_for_current_user' || name === 'listing_demand_item_activity_v1_0_for_current_user'),
       rpcCalls,
     );
     check('neither new service ever calls the original trusted-parameter RPC directly (build_listing_evidence_v1_0 / listing_demand_item_activity_v1_0 without the _for_current_user suffix)',
@@ -190,6 +191,38 @@ function main() {
       'route.ts and the two simpler services (search/item-context) call no raw RPC at all — only the two new analytics services do, and only the two named self-scoped wrappers (checked in C3)',
       !/\.rpc\(/.test(route) && !/\.rpc\(/.test(itemContextService) && !/\.rpc\(/.test(searchService),
     );
+  }
+
+  console.log('\n[C6 — MCP analytics phase 1 (20261210000000): new analytics services use ONLY self-scoped wrappers]');
+  {
+    const phase1: Record<string, { src: string; rpcs: string[] }> = {
+      // v1.0 wrapper = deploy-order fallback only (pre-migration server, default path).
+      inventoryAnalysisService: { src: inventoryAnalysisService, rpcs: ['build_listing_evidence_v1_0_for_current_user', 'build_listing_evidence_v1_1_for_current_user'] },
+      performancePatternsService: {
+        src: strip(read('src', 'lib', 'analytics', 'performancePatternsService.ts')),
+        rpcs: ['pattern_discovery_evidence_v2_13_for_current_user', 'performance_findings_evidence_v2_13_for_current_user'],
+      },
+      listingDemandMcp: { src: strip(read('src', 'lib', 'analytics', 'listingDemandMcp.ts')), rpcs: ['build_listing_demand_evidence_v1_1_for_current_user'] },
+    };
+    for (const [name, { src, rpcs }] of Object.entries(phase1)) {
+      const called = Array.from(src.matchAll(/\.rpc\(\s*'([a-zA-Z0-9_]+)'/g)).map((m) => m[1]).sort();
+      check(`${name}: calls exactly its self-scoped wrapper RPC(s)`, JSON.stringify(called) === JSON.stringify([...rpcs].sort()), called);
+      check(`${name}: every RPC is a _for_current_user wrapper`, called.every((n) => n.endsWith('_for_current_user')), called);
+      check(`${name}: no service_role / createClient / env / user id`, !/service_role|SERVICE_ROLE|createClient|process\.env|p_target_user_id|appUserId/.test(src));
+      check(`${name}: no mutation call`, !/\.(insert|update|upsert|delete)\s*\(/.test(src));
+    }
+    const projection = strip(read('src', 'lib', 'analytics', 'openInventoryDecisionEvidence.ts'));
+    check('openInventoryDecisionEvidence.ts is a pure projection (no database client, no RPC)', !/SupabaseClient|\.rpc\(|\.from\(\s*'/.test(projection));
+    check('handlers receive the request-scoped supabase client', /getPerformancePatternsForUser\(supabase,/.test(route) && /getListingDemandForUser\(supabase,/.test(route));
+    const schemaOf = (tool: string) => { const start = route.indexOf(`'${tool}'`); return route.slice(start, route.indexOf('annotations', start)); };
+    check('get_inventory_analysis advertises include_decision_evidence (default false)', /include_decision_evidence:\s*z\.boolean\(\)\.optional\(\)\.describe\('Default false/.test(schemaOf('get_inventory_analysis')));
+    const pp = schemaOf('get_performance_patterns');
+    check('get_performance_patterns schema: family / include_hypotheses / include_segments', /family:\s*z\.array/.test(pp) && /include_hypotheses:\s*z\.boolean/.test(pp) && /include_segments:\s*z\.boolean/.test(pp));
+    const ld = schemaOf('get_listing_demand');
+    check('get_listing_demand schema: end_date / trend_weeks (4|8|12) / include_items', /end_date:\s*z\.string/.test(ld) && /z\.literal\(4\), z\.literal\(8\), z\.literal\(12\)/.test(ld) && /include_items:\s*z\.boolean/.test(ld));
+    check('get_listing_demand description forbids treating realized deals as conversion', /NOT lead-to-deal conversion/.test(ld));
+    check('get_lead_activity and get_listing_demand descriptions point at each other (not merged)', /use get_listing_demand instead/.test(schemaOf('get_lead_activity')) && /Different from get_lead_activity/.test(ld));
+    check('get_performance_patterns description: realized-only, not a recommendation', /REALIZED/.test(pp) && /never ' \+\s*'a recommendation|never a recommendation/.test(pp));
   }
 
   console.log('\n[E — no generic SQL/table/RPC-name tool surface]');

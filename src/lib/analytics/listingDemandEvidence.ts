@@ -58,6 +58,7 @@ export interface DemandPeriod {
 }
 
 export interface DemandAnalysisContext {
+  /** SQL text still describes legacy lead_quality; the Negotiating+ / High Intent+ counts are peak_stage-based since 20261021000002. */
   lead_quality_semantics: string;
   deal_linkage_semantics: string;
 }
@@ -80,7 +81,9 @@ export interface DemandPeriodMetrics {
   // "_from_cohort" — leads whose first_contact_at fell in this period;
   // quality/status/message fields describe the CURRENT/lifetime state of
   // that cohort, never a historical snapshot at first_contact_at.
+  /** Compatibility key name: since 20261021000002 this carries Negotiating+ (peak_stage NEGOTIATING/HIGH_INTENT/CONVERTED; legacy lead_quality fallback), not legacy Serious+. */
   serious_plus_leads_from_cohort: number;
+  /** Since 20261021000002: High Intent+ (peak_stage HIGH_INTENT/CONVERTED; legacy lead_quality fallback). */
   high_intent_leads_from_cohort: number;
   completed_leads_from_cohort: number;
   cash_offer_leads_from_cohort: number;
@@ -109,6 +112,7 @@ export interface DemandSummaryChange {
   leads_started: DemandMetricChange;
   item_attributed_leads: DemandMetricChange;
   channel_attributed_leads: DemandMetricChange;
+  /** Compatibility key name: since 20261021000002 this carries Negotiating+ (peak_stage NEGOTIATING/HIGH_INTENT/CONVERTED; legacy lead_quality fallback), not legacy Serious+. */
   serious_plus_leads_from_cohort: DemandMetricChange;
   realized_deal_count: DemandMetricChange;
   realized_item_count: DemandMetricChange;
@@ -126,7 +130,9 @@ export interface DemandChannelPeriodSlice {
   channel_listing_days: number;
   distinct_listed_items: number;
   channel_attributed_leads: number;
+  /** Compatibility key name: since 20261021000002 this carries Negotiating+ (peak_stage NEGOTIATING/HIGH_INTENT/CONVERTED; legacy lead_quality fallback), not legacy Serious+. */
   serious_plus_attributed_leads_from_cohort: number;
+  /** Since 20261021000002: High Intent+ (peak_stage HIGH_INTENT/CONVERTED; legacy lead_quality fallback). */
   high_intent_attributed_leads_from_cohort: number;
   completed_leads_from_cohort: number;
   buyer_messages_from_attributed_lead_cohort: number;
@@ -177,7 +183,9 @@ export interface DemandItemEntry {
   leads_started_in_period: number;
   item_attributed_leads_in_period: number;
   channel_attributed_leads_in_period: number;
+  /** Compatibility key name: since 20261021000002 this carries Negotiating+ (peak_stage NEGOTIATING/HIGH_INTENT/CONVERTED; legacy lead_quality fallback), not legacy Serious+. */
   serious_plus_leads_from_cohort: number;
+  /** Since 20261021000002: High Intent+ (peak_stage HIGH_INTENT/CONVERTED; legacy lead_quality fallback). */
   high_intent_leads_from_cohort: number;
   completed_leads_from_cohort: number;
   buyer_messages_from_cohort: number;
@@ -208,7 +216,9 @@ export interface DemandWeeklyChannelEntry {
   channel_listing_days: number;
   distinct_listed_items: number;
   channel_attributed_leads: number;
+  /** Compatibility key name: since 20261021000002 this carries Negotiating+ (peak_stage NEGOTIATING/HIGH_INTENT/CONVERTED; legacy lead_quality fallback), not legacy Serious+. */
   serious_plus_attributed_leads_from_cohort: number;
+  /** Since 20261021000002: High Intent+ (peak_stage HIGH_INTENT/CONVERTED; legacy lead_quality fallback). */
   high_intent_attributed_leads_from_cohort: number;
   realized_deal_count_by_recorded_channel: number;
   leads_per_100_channel_listing_days: number | null;
@@ -230,7 +240,9 @@ export interface DemandWeeklyTrendEntry {
   leads_started: number;
   item_attributed_leads: number;
   channel_attributed_leads: number;
+  /** Compatibility key name: since 20261021000002 this carries Negotiating+ (peak_stage NEGOTIATING/HIGH_INTENT/CONVERTED; legacy lead_quality fallback), not legacy Serious+. */
   serious_plus_leads_from_cohort: number;
+  /** Since 20261021000002: High Intent+ (peak_stage HIGH_INTENT/CONVERTED; legacy lead_quality fallback). */
   high_intent_leads_from_cohort: number;
   realized_deal_count: number;
   realized_item_count: number;

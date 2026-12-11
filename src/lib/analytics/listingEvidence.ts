@@ -280,11 +280,21 @@ export interface ListingEvidence {
   module_limitations: string[];
 }
 
-export function isValidListingEvidence(value: unknown): value is ListingEvidence {
+/**
+ * Listing Evidence v1.1 (build_listing_evidence_v1_1, 20261210000000): the
+ * v1.0 contract unchanged plus an optional open_inventory_decision_evidence
+ * (corrected OIDS) when requested. Used by the MCP get_inventory_analysis path.
+ */
+export const LISTING_EVIDENCE_V1_1_SCHEMA_VERSION = '1.1';
+
+export function isValidListingEvidence(
+  value: unknown,
+  expectedSchemaVersion: string = LISTING_EVIDENCE_SCHEMA_VERSION,
+): value is ListingEvidence {
   if (typeof value !== 'object' || value === null) return false;
   const v = value as Record<string, unknown>;
   return (
-    v.schema_version === LISTING_EVIDENCE_SCHEMA_VERSION &&
+    v.schema_version === expectedSchemaVersion &&
     typeof v.generated_at === 'string' &&
     typeof v.evidence_scope === 'string' &&
     typeof v.population_summary === 'object' && v.population_summary !== null &&

@@ -19,6 +19,7 @@ export interface ItemActivityEntry {
   item_display_name: string;
   active_channels: ItemActivityChannel[];
   item_attributed_leads: number;
+  /** Compatibility key name: Negotiating+ since 20261021000002 (not legacy Serious+). */
   serious_plus_attributed_leads: number;
   offer_attributed_leads: number;
   item_listing_days: number;

@@ -9,8 +9,10 @@
 // the untouched canonical dataset.
 //
 // Identity: the Listing Evidence snapshot comes from
-// build_listing_evidence_v1_0_for_current_user() (migration
-// 20261013000000) — a self-scoped wrapper that resolves the caller
+// build_listing_evidence_v1_1_for_current_user(p_include_decision_evidence)
+// (migration 20261210000000; v1.1 = v1.0's exact dataset + optional
+// corrected OIDS decision evidence, computed in the same single call) — a
+// self-scoped wrapper that resolves the caller
 // entirely from auth.uid()/get_app_user_id(), never a parameter. item_
 // listings / item_listing_price_history are read directly — both tables'
 // own RLS ("select own" policies, user_id = get_app_user_id()) already
@@ -20,7 +22,8 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { ItemListing, ItemListingPriceHistory } from '@/types';
-import { isValidListingEvidence, ListingEvidenceError, type ListingEvidence } from './listingEvidence';
+import { isValidListingEvidence, ListingEvidenceError, LISTING_EVIDENCE_SCHEMA_VERSION, LISTING_EVIDENCE_V1_1_SCHEMA_VERSION, type ListingEvidence } from './listingEvidence';
+import { projectOpenInventoryDecisionEvidence, type CapitalPosition, type DecisionEvidence } from './openInventoryDecisionEvidence';
 import {
   buildAnalysisExportData,
   type AnalysisExportData,
@@ -49,13 +52,26 @@ export interface InventoryAnalysisFilters {
   max_days_listed?: number;
   /** Default true. Set false to omit each item's listing_history (price-change detail) and shrink the response for broad queries that don't need it. */
   include_listing_history?: boolean;
+  /**
+   * Default false. true adds Open Inventory Decision Support evidence: a
+   * decision_evidence block on every itemized open item and one portfolio-
+   * level capital_position (see openInventoryDecisionEvidence.ts). Evidence
+   * only — never an action.
+   */
+  include_decision_evidence?: boolean;
 }
+
+/** An itemized open item, optionally carrying OIDS decision_evidence. */
+export type WithDecisionEvidence<T> = T & { decision_evidence?: DecisionEvidence | null };
+
+/** AnalysisExportData plus, when requested, the OIDS portfolio block. */
+export type InventoryAnalysisData = AnalysisExportData & { capital_position?: CapitalPosition };
 
 export interface InventoryAnalysisResult {
   generated_at: string;
   filters_applied: InventoryAnalysisFilters;
   item_count: number;
-  data: AnalysisExportData;
+  data: InventoryAnalysisData;
 }
 
 /** Longest current listing age (days) among an item's active listings; null when not currently listed or age is unknown. */
@@ -99,7 +115,7 @@ function filterBase<T extends ExportUnlistedItemEvidence>(
  * filters against the same `data` object can never let one call's
  * filtering leak into another's.
  */
-export function applyInventoryAnalysisFilters(data: AnalysisExportData, filters: InventoryAnalysisFilters): AnalysisExportData {
+export function applyInventoryAnalysisFilters(data: InventoryAnalysisData, filters: InventoryAnalysisFilters): InventoryAnalysisData {
   const itemIds = filters.item_ids && filters.item_ids.length > 0 ? new Set(filters.item_ids) : null;
   const purpose = norm(filters.purpose);
   const brand = norm(filters.brand);
@@ -151,24 +167,61 @@ export function applyInventoryAnalysisFilters(data: AnalysisExportData, filters:
  * Copy/Download Analysis Data produces); callers apply filtering with
  * applyInventoryAnalysisFilters.
  */
-export async function getCanonicalInventoryAnalysis(client: SupabaseClient): Promise<AnalysisExportData> {
-  const [evidenceRes, listingsRes, priceHistoryRes] = await Promise.all([
-    client.rpc('build_listing_evidence_v1_0_for_current_user'),
+export async function getCanonicalInventoryAnalysis(
+  client: SupabaseClient,
+  options: { includeDecisionEvidence?: boolean } = {},
+): Promise<InventoryAnalysisData> {
+  const includeDecisionEvidence = options.includeDecisionEvidence === true;
+  const [v11Res, listingsRes, priceHistoryRes] = await Promise.all([
+    client.rpc('build_listing_evidence_v1_1_for_current_user', { p_include_decision_evidence: includeDecisionEvidence }),
     client.from('item_listings').select('*'),
     client.from('item_listing_price_history').select('*'),
   ]);
-
+  let evidenceRes = v11Res;
+  let expectedSchemaVersion = LISTING_EVIDENCE_V1_1_SCHEMA_VERSION;
+  // Deploy-order safety: until migration 20261210000000 is applied, the v1.1
+  // wrapper does not exist (PostgREST PGRST202). The default path then reads
+  // the v1.0 wrapper — the identical dataset (asserted by
+  // scripts/test-mcp-analytics-phase1.ts) — so the existing tool keeps
+  // working. Decision evidence itself genuinely requires the migration.
+  if (v11Res.error && (v11Res.error as { code?: string }).code === 'PGRST202') {
+    if (includeDecisionEvidence) {
+      throw new InventoryAnalysisServiceError('decision evidence is not available yet on this server (database migration 20261210000000 pending)');
+    }
+    evidenceRes = await client.rpc('build_listing_evidence_v1_0_for_current_user');
+    expectedSchemaVersion = LISTING_EVIDENCE_SCHEMA_VERSION;
+  }
   if (evidenceRes.error) throw new InventoryAnalysisServiceError(`listing evidence: ${evidenceRes.error.message}`);
-  if (!isValidListingEvidence(evidenceRes.data)) throw new InventoryAnalysisServiceError('listing evidence: unexpected shape');
+  if (!isValidListingEvidence(evidenceRes.data, expectedSchemaVersion)) throw new InventoryAnalysisServiceError('listing evidence: unexpected shape');
   if (listingsRes.error) throw new InventoryAnalysisServiceError(`item_listings: ${listingsRes.error.message}`);
   if (priceHistoryRes.error) throw new InventoryAnalysisServiceError(`item_listing_price_history: ${priceHistoryRes.error.message}`);
 
   const evidence: ListingEvidence = evidenceRes.data;
-  return buildAnalysisExportData({
+  const data: InventoryAnalysisData = buildAnalysisExportData({
     evidence,
     itemListings: (listingsRes.data ?? []) as ItemListing[],
     priceHistory: (priceHistoryRes.data ?? []) as ItemListingPriceHistory[],
   });
+  if (!includeDecisionEvidence) return data;
+
+  const itemizedItemIds = new Set<number>(
+    [...data.listed_items, ...data.unlisted_business_items, ...data.unlisted_hybrid_items, ...data.unlisted_unclassified_items].map((i) => i.item_id),
+  );
+  const projection = projectOpenInventoryDecisionEvidence(
+    (evidenceRes.data as unknown as Record<string, unknown>).open_inventory_decision_evidence,
+    { itemizedItemIds },
+  );
+  if (!projection) throw new InventoryAnalysisServiceError('decision evidence: unexpected shape');
+  const attach = <T extends { item_id: number }>(items: T[]): WithDecisionEvidence<T>[] =>
+    items.map((item) => ({ ...item, decision_evidence: projection.byItemId.get(item.item_id) ?? null }));
+  return {
+    ...data,
+    listed_items: attach(data.listed_items),
+    unlisted_business_items: attach(data.unlisted_business_items),
+    unlisted_hybrid_items: attach(data.unlisted_hybrid_items),
+    unlisted_unclassified_items: attach(data.unlisted_unclassified_items),
+    capital_position: projection.capitalPosition,
+  };
 }
 
 function countItems(data: AnalysisExportData): number {
@@ -177,7 +230,7 @@ function countItems(data: AnalysisExportData): number {
 
 /** Full get_inventory_analysis tool implementation: load the canonical dataset, filter, wrap with metadata. */
 export async function getInventoryAnalysisForUser(client: SupabaseClient, filters: InventoryAnalysisFilters): Promise<InventoryAnalysisResult> {
-  const canonical = await getCanonicalInventoryAnalysis(client);
+  const canonical = await getCanonicalInventoryAnalysis(client, { includeDecisionEvidence: filters.include_decision_evidence === true });
   const data = applyInventoryAnalysisFilters(canonical, filters);
   return {
     generated_at: canonical.generated_at,

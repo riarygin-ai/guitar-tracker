@@ -1,7 +1,11 @@
-// Remote MCP server for Guitar Tracker — exactly thirteen tools: nine read-only
+// Remote MCP server for Guitar Tracker — exactly fifteen tools: eleven read-only
 // (search_inventory, get_item_context, get_inventory_analysis,
 // get_lead_activity, find_contact_history, get_leads, get_operations_analysis,
-// get_operation_context, get_deal_chain), two lead WRITE tools
+// get_operation_context, get_deal_chain, and — MCP analytics phase 1,
+// 20261210000000 — get_performance_patterns (realized Pattern Discovery +
+// realized-performance Insights) and get_listing_demand (Listing Demand
+// Evidence); get_inventory_analysis also gained include_decision_evidence
+// (OIDS)), two lead WRITE tools
 // (record_lead_interaction, void_lead_event — src/lib/leads/leadWriteService.ts,
 // writing only through the SECURITY DEFINER apply_lead_interaction RPC with the
 // caller's own identity) and one listing WRITE tool (manage_listing —
@@ -65,6 +69,8 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { buildItemContextToolResult } from '@/lib/analytics/itemContextToolResult';
 import { searchInventoryForUser, INVENTORY_SEARCH_MAX_RESULTS } from '@/lib/inventorySearchService';
 import { getInventoryAnalysisForUser } from '@/lib/analytics/inventoryAnalysisService';
+import { getPerformancePatternsForUser, PerformancePatternsServiceError, PERFORMANCE_PATTERN_FAMILIES } from '@/lib/analytics/performancePatternsService';
+import { getListingDemandForUser, ListingDemandMcpError } from '@/lib/analytics/listingDemandMcp';
 import { getLeadActivityForUser, LeadActivityServiceError } from '@/lib/analytics/leadActivityService';
 import { findContactHistoryForUser, ContactHistoryServiceError } from '@/lib/analytics/contactHistoryService';
 import { getOperationsAnalysisForUser, getOperationContextForUser, OperationsServiceError, OPERATION_TYPES } from '@/lib/analytics/operationsService';
@@ -150,7 +156,19 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         '"how are my Gibsons doing?" -> { brand: ["Gibson"] }). Calling with no filters never ' +
         'restricts to one brand, purpose, platform, or listed-only inventory — it is the full ' +
         'current picture. Includes complete listing history but NOT lead-demand history — for ' +
-        'stale/weak-demand or rotation conclusions, combine it with get_lead_activity (join on item_id).',
+        'stale/weak-demand or rotation conclusions, combine it with get_lead_activity (join on item_id) or ' +
+        'get_listing_demand (exposure-normalized response). ' +
+        'Set include_decision_evidence: true for a business/capital review ("what should I focus on?", "where is capital ' +
+        'tied up?", stale or realization review): every itemized item then carries decision_evidence (Open Inventory ' +
+        'Decision Support: Purpose policy, acquisition value band, open-capital share, listing-history lifecycle, a ' +
+        'realized ECONOMIC comparable cohort — realization rate, median net profit/ROI, confidence — and a LIQUIDITY ' +
+        'cohort — median/p75 days on market, median holding days, purpose-matched or cross-Purpose — plus deterministic ' +
+        'reason_codes), and data.capital_position summarizes the WHOLE open portfolio (capital by Purpose, ownership-age ' +
+        'concentration, Hybrid review signals, Personal items incl. unlisted ones, which are otherwise only summarized). ' +
+        'reason_codes are evidence flags, NEVER instructions: Business codes reflect its active-realization policy; Hybrid ' +
+        'gets neutral review signals (not pressure to sell); Personal gets no sell-pressure codes at all. Comparable ' +
+        'cohorts are aggregates over all app users\' realized items (no other user\'s item is ever returned). ' +
+        'has_listing_history is "has an active or ended listing record", not "listed today" — use active_listings for that.',
       inputSchema: z.object({
         item_ids: z.array(z.number().int().positive()).optional().describe('Restrict to these inventory item ids.'),
         status: z.array(z.enum(['listed', 'unlisted'])).optional()
@@ -162,6 +180,7 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         min_days_listed: z.number().int().min(0).optional().describe('Only items whose current (longest-running) listing age is at least this many days. Excludes unlisted items.'),
         max_days_listed: z.number().int().min(0).optional().describe('Only items whose current (longest-running) listing age is at most this many days. Excludes unlisted items.'),
         include_listing_history: z.boolean().optional().describe('Default true. Set false to omit per-listing price history and shrink the response for broad questions that only need summary numbers.'),
+        include_decision_evidence: z.boolean().optional().describe('Default false. true adds per-item decision_evidence (comparable economic/liquidity cohorts, capital share, reason_codes) and a portfolio capital_position. Use for business inventory, capital, stale-inventory or realization reviews.'),
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
@@ -188,7 +207,10 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         'Buckets with is_partial=true are incomplete periods. Items with no leads ever are listed ' +
         'in items_without_leads. Stages: INQUIRY < ENGAGED < NEGOTIATING < HIGH_INTENT < CONVERTED; negotiating_plus ' +
         'replaces the legacy Serious+ (legacy quality fields are kept for one release). For one item\'s full lead notes and ' +
-        'event history use get_item_context.',
+        'event history use get_item_context. This tool answers "what buyer activity exists for my items" (every lead on the ' +
+        'item, by its own item link); for buyer response RELATIVE TO LISTING EXPOSURE (listing days, exposure-attributed ' +
+        'leads, leads per 100 channel-listing-days, channel comparison) use get_listing_demand instead — the two use ' +
+        'different counting rules and must not be added together.',
       inputSchema: z.object({
         bucket: z.enum(['week', 'month']).optional()
           .describe('Calendar grouping: "week" (Monday-Sunday, default) or "month" (1st-last day).'),
@@ -381,6 +403,79 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
       const result = await getDealChainForUser(supabase, item_id);
       if (result === null) return { content: [{ type: 'text', text: 'Item not found.' }], isError: true };
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    },
+  );
+
+  // ── MCP analytics phase 1 (20261210000000): deterministic evidence only ──
+  server.registerTool(
+    'get_performance_patterns',
+    {
+      description:
+        'Historical REALIZED performance evidence from your completed sale/trade exits only — never open inventory, never ' +
+        'a recommendation of what to sell now, never a prediction. Use for "what kinds of deals have worked best for me?", ' +
+        '"which brands/categories/types or acquisition bands produced stronger realized economics?", "do exit methods, ' +
+        'deal channels or channel journeys differ?", "which listing platform realized faster?". Computed on demand from ' +
+        'current data (all Purposes included, current Purpose). Returns: patterns — CONFIRMED Pattern Discovery patterns ' +
+        '(novel families) with leave-one-out peer baselines, per-metric effects (median net profit, median ROI, median ' +
+        'days on market; value, peer median, advantage, relative advantage, materiality), sample sizes and confidence; ' +
+        'hypotheses — PRELIMINARY patterns that met only exploratory thresholds (say so; never present as confirmed); ' +
+        'performance_findings — deterministic peer comparisons for the fixed families (acquisition band, category x band, ' +
+        'acquisition method, deal-in/out channel, channel journey, listing platform): top qualifying segment + runner-up, ' +
+        'metrics, peer baseline, triggered rules, confidence; selection_summary; optional segments (raw per-segment ' +
+        'realized medians for every family). Associations only, not causation. Read semantics and limitations; weigh ' +
+        'absolute profit and sample size, not ROI alone. Empty patterns with status no_eligible_patterns means too little ' +
+        'realized history met the thresholds — not that nothing works.',
+      inputSchema: z.object({
+        family: z.array(z.enum(PERFORMANCE_PATTERN_FAMILIES as [string, ...string[]])).optional()
+          .describe('Only return rows for these Pattern Discovery families (selection still runs over all families).'),
+        include_hypotheses: z.boolean().optional().describe('Default true. false omits preliminary hypotheses.'),
+        include_segments: z.boolean().optional().describe('Default false. true adds raw per-segment realized medians and evaluation status (larger payload).'),
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const result = await getPerformancePatternsForUser(supabase, args);
+        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      } catch (err) {
+        if (err instanceof PerformancePatternsServiceError) return { content: [{ type: 'text', text: err.message }], isError: true };
+        throw err;
+      }
+    },
+  );
+
+  server.registerTool(
+    'get_listing_demand',
+    {
+      description:
+        'Buyer response RELATIVE TO LISTING EXPOSURE (Listing Demand Evidence). Use for "which channels generate buyer ' +
+        'response for their exposure?", "is demand improving or weakening?", "which items get many listing days but little ' +
+        'interest (or unusually strong interest)?", "how are Marketplace / Kijiji / Reverb behaving?". Returns: market ' +
+        '(current 7 days ending end_date vs the 7 days before, plus changes), channels (same, per listing channel), items ' +
+        '(every currently listed item: item/channel listing days, attributed leads, Negotiating+, High Intent+, offers, best ' +
+        'cash offer, current listing-cycle leads, last lead date), trend (trend_weeks rolling 7-day buckets, market + per ' +
+        'channel) and data_quality (attribution coverage, undated leads). Exposure: item_listing_days (item-days) and ' +
+        'channel_listing_days (item-channel-days). A lead is item-attributed when first contact fell on a day the item had ' +
+        'listing exposure; channel-attributed when also on that lead\'s channel. Prefer leads_per_100_channel_listing_days ' +
+        'with exposure over raw lead counts. Purpose-agnostic. realized_side_evidence (realized deal counts, incl. by ' +
+        'recorded channel) is factual activity reported SIDE BY SIDE — it is NOT lead-to-deal conversion; never divide ' +
+        'deals by leads or call it a conversion rate. Different from get_lead_activity (every lead by item link, no exposure ' +
+        'attribution) — do not add the two together. No buyer names or notes.',
+      inputSchema: z.object({
+        end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('YYYY-MM-DD, inclusive end of the 7-day period and of the trend. Default today (America/Toronto); not in the future.'),
+        trend_weeks: z.union([z.literal(4), z.literal(8), z.literal(12)]).optional().describe('Weekly trend length: 4 (default), 8 or 12.'),
+        include_items: z.boolean().optional().describe('Default true. false omits the per-item list (items_summary counts stay).'),
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const result = await getListingDemandForUser(supabase, args);
+        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      } catch (err) {
+        if (err instanceof ListingDemandMcpError) return { content: [{ type: 'text', text: err.message }], isError: true };
+        throw err;
+      }
     },
   );
 
