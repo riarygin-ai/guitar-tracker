@@ -31,7 +31,9 @@ import {
 } from './setup-analytics-test-fixtures';
 import {
   weightToKg, kgToLb, weightView, resolveBrand, prepareHistorical, isMigrationPending, prepareItemFields, type ItemLookups,
+  HISTORICAL_DEFAULT_ACQUISITION_DATE,
 } from '../src/lib/inventory/itemFields';
+import { buildItemContext as buildListingContext, listingItemFromRow, SYSTEM_PROMPT, LISTING_INSTRUCTIONS } from '../src/lib/openai';
 import { planItemUpdate } from '../src/lib/inventory/inventoryItemWriteService';
 import { buildItemContext } from '../src/lib/itemContext';
 
@@ -119,14 +121,34 @@ function pureChecks() {
   check('misspelling "Gibsen" → SIMILAR', resolveBrand(l, 'Gibsen').kind === 'SIMILAR');
   check('unrelated "Ibanez" → NEW', resolveBrand(l, 'Ibanez').kind === 'NEW');
 
-  console.log('\n[P3 — Historical Insert: explicit date + value, the inventory form\'s rules]');
+  console.log('\n[P3 — Historical Insert: explicit date or the historical default; value always explicit]');
   const now = new Date('2026-12-16T12:00:00Z');
   const ok = prepareHistorical({ acquisition_date: '2019-05-04', value_in: 900, acquisition_method: 'purchase' }, 'Item', now);
   check('valid → request with method', ok.ok && ok.request.acquisition_date === '2019-05-04' && ok.request.value_in === 900 && ok.request.method === 'purchase');
   const def = prepareHistorical({ acquisition_date: '2019-05-04', value_in: 900 }, 'Item', now);
   check('method defaults to unknown (= Historical Import), like the form', def.ok && def.request.method === 'unknown');
   const miss = prepareHistorical({}, 'Item', now);
-  check('no date / no value → MISSING (never defaulted to today)', !miss.ok && miss.reason === 'MISSING' && miss.missing.length === 2);
+  check('no value → MISSING value_in only (the date has a default; value never does)', !miss.ok && miss.reason === 'MISSING' && JSON.stringify(miss.missing) === JSON.stringify(['historical_insert.value_in']));
+  check('historical default is 2024-01-01 (Jan-1 convention of the existing data)', HISTORICAL_DEFAULT_ACQUISITION_DATE === '2024-01-01');
+  const dflt = prepareHistorical({ value_in: 400 }, 'Item', now);
+  check('no acquisition_date → default date, defaulted: true', dflt.ok && dflt.request.acquisition_date === '2024-01-01' && dflt.defaulted === true);
+  check('explicit date → used as given, defaulted: false', ok.ok && ok.defaulted === false);
+  const yr = prepareHistorical({ value_in: 400 }, 'Item', now, 2025);
+  check('default would predate the item\'s year (2025 model) → MISSING acquisition_date with an explanation', !yr.ok && yr.reason === 'MISSING' && yr.missing.includes('historical_insert.acquisition_date') && /before the item's year 2025/.test((yr as { message?: string }).message ?? ''));
+  check('item year 2024 or earlier → default is fine', prepareHistorical({ value_in: 400 }, 'Item', now, 2024).ok);
+
+  console.log('\n[P7 — AI listing generation context: Description public, Notes private]');
+  const rowBase = { model: 'Telecaster', year: 2019, color: 'Blue', condition: 'Excellent', serial_number: 'MX1', estimated_sold_value: '1450', weight_kg: '3.719' };
+  const withDesc = buildListingContext(listingItemFromRow({ ...rowBase, description: 'Maple neck, two humbuckers. Includes gig bag.', notes: 'Paid C$900 from Dave in Mississauga; target margin 40%.' }, 'Fender', 'Electric Guitar'));
+  check('Description is sent as the clearly labelled public source', /Item description \(public, seller-provided facts\):\nMaple neck, two humbuckers\. Includes gig bag\./.test(withDesc), withDesc);
+  check('with a Description, private Notes are NOT sent at all (no paid price / contact / margin)', !/Paid C\$900|Dave|margin/.test(withDesc), withDesc);
+  check('weight is sent in kg and lb', /Weight: 3\.719 kg \(8\.2 lb\)/.test(withDesc), withDesc);
+  const legacy = buildListingContext(listingItemFromRow({ ...rowBase, description: null, notes: 'Neck pickup swapped. Paid C$900.' }, 'Fender', 'Electric Guitar'));
+  check('no Description (legacy item) → Notes sent marked PRIVATE / not for publication', /Private seller notes \(INTERNAL — not for publication/.test(legacy) && !/Item description/.test(legacy), legacy);
+  const none = buildListingContext(listingItemFromRow({ ...rowBase }, 'Fender', 'Electric Guitar'));
+  check('neither → no notes/description block', !/notes|description/i.test(none.replace(/Serial number.*$/m, '')), none);
+  check('system prompt: Item Description is source #1; Private Seller Notes rules forbid price/cost/acquisition/contact/business disclosure', /1\. Item Description — the most important source/.test(SYSTEM_PROMPT) && /Private Seller Notes/.test(SYSTEM_PROMPT) && /Never disclose: what the seller paid/.test(SYSTEM_PROMPT) && /contact names/.test(SYSTEM_PROMPT) && /business plans/.test(SYSTEM_PROMPT) && !/1\. Seller Notes/.test(SYSTEM_PROMPT));
+  check('built-in channel instructions no longer tell the model to mine "seller notes"', !Object.values(LISTING_INSTRUCTIONS).some((t) => /seller notes/i.test(t)));
   check('future date rejected', !prepareHistorical({ acquisition_date: '2027-01-02', value_in: 5 }, 'Item', now).ok);
   check('impossible date rejected', !prepareHistorical({ acquisition_date: '2019-02-30', value_in: 5 }, 'Item', now).ok);
   check('value_in 0 rejected', !prepareHistorical({ acquisition_date: '2019-02-03', value_in: 0 }, 'Item', now).ok);
@@ -291,7 +313,19 @@ async function main() {
     const h1b = await call(tA, 'create_inventory_item', hArgs);
     check('retry → replay; still one acquisition deal', h1b.replayed === true && h1b.item_id === h1.item_id && (await dealsOf(h1.item_id)).length === 1);
     const hMiss = await call(tA, 'create_inventory_item', { ...hArgs, mutation_id: uuid(), serial_number: 'OTHER-1', model: `${TAG} SG Two`, historical_insert: { acquisition_method: 'trade' } });
-    check('historical without acquisition_date / value_in → REVIEW_REQUIRED (never defaulted)', hMiss.result === 'REVIEW_REQUIRED' && hMiss.missing.includes('historical_insert.acquisition_date') && hMiss.missing.includes('historical_insert.value_in'), hMiss._text);
+    check('historical without value_in → REVIEW_REQUIRED for value_in only (never defaulted)', hMiss.result === 'REVIEW_REQUIRED' && JSON.stringify(hMiss.missing) === JSON.stringify(['historical_insert.value_in']), hMiss._text);
+    const hDefArgs = { ...hArgs, mutation_id: uuid(), serial_number: 'OTHER-D', model: `${TAG} SG Default`, historical_insert: { value_in: 650, acquisition_method: 'trade' } };
+    const hDef = await call(tA, 'create_inventory_item', hDefArgs);
+    const hDefDeals = await dealsOf(hDef.item_id);
+    check('historical without acquisition_date → CREATED on the default 2024-01-01; result says acquisition_date_defaulted: true', hDef.result === 'CREATED' && hDef.acquisition_date === '2024-01-01' && hDef.historical_insert?.acquisition_date === '2024-01-01' && hDef.historical_insert?.acquisition_date_defaulted === true && hDef.lines.some((l: string) => /2024-01-01 \(default — real date unknown\)/.test(l)), hDef._text);
+    check('default-dated item: ONE Historical Trade deal on 2024-01-01, value 650, no cash', hDefDeals.length === 1 && hDefDeals[0].deals.deal_date === '2024-01-01' && hDefDeals[0].deals.deal_type === 'Historical Trade' && Number(hDefDeals[0].total_value) === 650 && (await cashCount(A)) === cashBefore, hDefDeals);
+    const hDefReplay = await call(tA, 'create_inventory_item', hDefArgs);
+    check('retry of the default-dated request → replay, still reports defaulted: true', hDefReplay.replayed === true && hDefReplay.historical_insert?.acquisition_date_defaulted === true);
+    check('explicit date → acquisition_date_defaulted: false', h1.historical_insert?.acquisition_date_defaulted === false);
+    const hNewModel = await call(tA, 'create_inventory_item', { ...hArgs, mutation_id: uuid(), serial_number: 'OTHER-Y', model: `${TAG} SG 2025`, year: 2025, historical_insert: { value_in: 650 } });
+    check('2025 model without a date → REVIEW_REQUIRED (default 2024-01-01 would predate it); nothing written', hNewModel.result === 'REVIEW_REQUIRED' && hNewModel.missing.includes('historical_insert.acquisition_date') && !(await admin.from('inventory_items').select('id').eq('model', `${TAG} SG 2025`)).data?.length, hNewModel._text);
+    const normalNoDate = await call(tA, 'create_inventory_item', { ...normalArgs, mutation_id: uuid(), model: `${TAG} Normal No Default`, serial_number: 'NND-1' });
+    check('normal (non-historical) item never gets the default: no deal, acquisition_date null', normalNoDate.result === 'CREATED' && normalNoDate.acquisition_date === null && (await dealsOf(normalNoDate.item_id)).length === 0, normalNoDate._text);
     const hFuture = await call(tA, 'create_inventory_item', { ...hArgs, mutation_id: uuid(), serial_number: 'OTHER-2', model: `${TAG} SG Three`, historical_insert: { acquisition_date: '2099-01-01', value_in: 10 } });
     check('historical acquisition in the future → REJECTED', hFuture.result === 'REJECTED', hFuture._text);
     const hUnknown = await call(tA, 'create_inventory_item', { ...hArgs, mutation_id: uuid(), serial_number: 'OTHER-3', model: `${TAG} SG Four`, historical_insert: { acquisition_date: '2017-03-01', value_in: 700 } });
@@ -446,7 +480,12 @@ async function main() {
     const dOutDup = await call(tA, 'create_operation_draft', { ...onArgs, mutation_id: uuid(), outgoing_item_ids: [] });
     check('the same outgoing new item again (same serial now in GT) → REVIEW_REQUIRED POSSIBLE_DUPLICATE, nothing written', dOutDup.result === 'REVIEW_REQUIRED' && dOutDup.reason === 'POSSIBLE_DUPLICATE' && dOutDup.possible_duplicates?.[0]?.item_id === newOutId, dOutDup._text);
     const dOutMiss = await call(tA, 'create_operation_draft', { mutation_id: uuid(), operation_type: 'SELL', outgoing_new_items: [{ brand: 'Boss', model: `${TAG} BD-2`, type: 'Pedal', category: 'Pedals', condition: 'Good', purpose: 'Business', estimated_sold_value: 90, historical_insert: { acquisition_method: 'unknown' } }] });
-    check('outgoing new item without acquisition date / value → REVIEW_REQUIRED MISSING_REQUIRED_FIELDS (never defaulted); nothing written', dOutMiss.result === 'REVIEW_REQUIRED' && dOutMiss.reason === 'MISSING_REQUIRED_FIELDS' && dOutMiss.missing.some((m: string) => /acquisition_date/.test(m)) && !(await admin.from('inventory_items').select('id').eq('model', `${TAG} BD-2`)).data?.length, dOutMiss._text);
+    check('outgoing new item without value_in → REVIEW_REQUIRED MISSING_REQUIRED_FIELDS (value never defaulted); nothing written', dOutMiss.result === 'REVIEW_REQUIRED' && dOutMiss.reason === 'MISSING_REQUIRED_FIELDS' && JSON.stringify(dOutMiss.missing) === JSON.stringify(['outgoing_new_items[0].historical_insert.value_in']) && !(await admin.from('inventory_items').select('id').eq('model', `${TAG} BD-2`)).data?.length, dOutMiss._text);
+    const dOutDef = await call(tA, 'create_operation_draft', { mutation_id: uuid(), operation_type: 'SELL', occurred_on: '2026-12-22', outgoing_new_items: [{ brand: 'Boss', model: `${TAG} CE-2`, type: 'Pedal', category: 'Pedals', condition: 'Good', purpose: 'Business', estimated_sold_value: 150, historical_insert: { value_in: 60 } }] });
+    const defOutId = dOutDef.historical_inserts?.[0]?.item_id;
+    check('draft outgoing_new_items without acquisition_date → default 2024-01-01, acquisition_date_defaulted: true, Historical Import', dOutDef.result === 'CREATED' && dOutDef.historical_inserts?.[0]?.acquisition_date === '2024-01-01' && dOutDef.historical_inserts?.[0]?.acquisition_date_defaulted === true && (await dealsOf(defOutId))[0]?.deals.deal_date === '2024-01-01' && (await dealsOf(defOutId))[0]?.deals.deal_type === 'Historical Import' && dOutDef.lines.some((l: string) => /default — real date unknown/.test(l)), dOutDef._text);
+    check('draft explicit outgoing date → acquisition_date_defaulted: false', dOut.historical_inserts?.[0]?.acquisition_date_defaulted === false);
+    check('incoming draft items never get a historical date (no deal for the incoming item)', (await dealsOf(inRow.id)).length === 0 && dIn.historical_inserts.length === 0);
     const { data: disc, error: discErr } = await cA.rpc('discard_operation_draft', { p_draft_id: dOut.draft_id, p_remove_new_items: true });
     check('discarding the draft removes its incoming item but KEEPS the historical outgoing item (real inventory)', !discErr && (await itemRow(newOutId)) !== null && (await itemRow(newOutId)).status === 'owned' && (disc as Any).removed_item_ids.length === 1, { disc, discErr });
   } finally {

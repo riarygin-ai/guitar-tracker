@@ -374,23 +374,43 @@ export function torontoToday(now: Date = new Date()): string {
  * the deal type comes from the method (default unknown). Never defaulted or
  * inferred. A date in the future cannot be a past acquisition.
  */
-export function prepareHistorical(h: HistoricalInsertInput | null | undefined, label: string, now: Date = new Date()):
-  { ok: true; request: HistoricalRequest } | { ok: false; reason: 'VALIDATION_ERROR'; message: string } | { ok: false; reason: 'MISSING'; missing: string[] } {
+/**
+ * Acquisition date of a Historical Insert whose real date is unknown.
+ *
+ * Convention found in the existing data (2026-12-16, 101 historical
+ * acquisitions): an unknown day is recorded as JANUARY 1 of the estimated
+ * year — 60 of 101 sit on a Jan-1 date (2025-01-01 ×32, 2024-01-01 ×18,
+ * 2023-01-01 ×8, 2022/2026-01-01 ×1), but no single date is the one default
+ * (each Jan-1 date stands for a different year). When not even the year is
+ * known, 2024-01-01 is used. A known year only → send YYYY-01-01 explicitly.
+ * Only ever applied to Historical Inserts — never to purchases or incoming
+ * trade items (their date is the operation's date).
+ */
+export const HISTORICAL_DEFAULT_ACQUISITION_DATE = '2024-01-01';
+
+export function prepareHistorical(h: HistoricalInsertInput | null | undefined, label: string, now: Date = new Date(), itemYear?: number | null):
+  { ok: true; request: HistoricalRequest; defaulted: boolean } | { ok: false; reason: 'VALIDATION_ERROR'; message: string } | { ok: false; reason: 'MISSING'; missing: string[]; message?: string } {
   const missing: string[] = [];
-  const date = clean(h?.acquisition_date ?? null);
-  if (!date) missing.push('historical_insert.acquisition_date');
+  const given = clean(h?.acquisition_date ?? null);
+  const defaulted = !given;
+  const date = given ?? HISTORICAL_DEFAULT_ACQUISITION_DATE;
   if (h?.value_in == null) missing.push('historical_insert.value_in');
+  // The default must not predate the item itself (e.g. a 2025 model cannot have been owned since 2024-01-01).
+  if (defaulted && itemYear != null && itemYear > Number(HISTORICAL_DEFAULT_ACQUISITION_DATE.slice(0, 4))) {
+    missing.push('historical_insert.acquisition_date');
+    return { ok: false, reason: 'MISSING', missing, message: `${label}: the default acquisition date ${HISTORICAL_DEFAULT_ACQUISITION_DATE} is before the item's year ${itemYear} — ask the user for the acquisition date (or year → ${itemYear}-01-01).` };
+  }
   if (missing.length) return { ok: false, reason: 'MISSING', missing };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date!) || new Date(`${date}T12:00:00Z`).toISOString().slice(0, 10) !== date) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || new Date(`${date}T12:00:00Z`).toISOString().slice(0, 10) !== date) {
     return { ok: false, reason: 'VALIDATION_ERROR', message: `${label}: historical_insert.acquisition_date must be a real date, YYYY-MM-DD.` };
   }
-  if (date! > torontoToday(now)) return { ok: false, reason: 'VALIDATION_ERROR', message: `${label}: historical_insert.acquisition_date cannot be in the future (a Historical Insert records an item the user already owns).` };
+  if (date > torontoToday(now)) return { ok: false, reason: 'VALIDATION_ERROR', message: `${label}: historical_insert.acquisition_date cannot be in the future (a Historical Insert records an item the user already owns).` };
   if (!(Number.isFinite(h!.value_in) && (h!.value_in as number) > 0 && (h!.value_in as number) <= ITEM_VALUE_MAX)) {
     return { ok: false, reason: 'VALIDATION_ERROR', message: `${label}: historical_insert.value_in must be greater than 0.` };
   }
   const method = (h?.acquisition_method ?? 'unknown') as HistoricalMethod;
   if (!HISTORICAL_METHODS.includes(method)) return { ok: false, reason: 'VALIDATION_ERROR', message: `${label}: historical_insert.acquisition_method must be purchase, trade or unknown.` };
-  return { ok: true, request: { acquisition_date: date!, value_in: h!.value_in as number, method } };
+  return { ok: true, request: { acquisition_date: date, value_in: h!.value_in as number, method }, defaulted };
 }
 
 export const HISTORICAL_DEAL_TYPE: Record<HistoricalMethod, string> = {

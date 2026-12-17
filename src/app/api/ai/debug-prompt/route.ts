@@ -4,6 +4,7 @@ import {
   SYSTEM_PROMPT,
   LISTING_INSTRUCTIONS,
   buildItemContext,
+  listingItemFromRow,
   MODEL_ID,
   MAX_TOKENS,
   TEMPERATURE,
@@ -133,17 +134,7 @@ export async function POST(req: NextRequest) {
   }
 
   // ── Build messages (mirrors generateListing, no OpenAI call) ─────────────────
-  const listingItem = {
-    brandName:          (item.brands as any)?.name ?? 'Unknown brand',
-    model:              item.model,
-    subtypeName,
-    year:               item.year               ?? null,
-    color:              item.color              ?? null,
-    condition:          item.condition          ?? null,
-    serialNumber:       item.serial_number      ?? null,
-    estimatedSoldValue: item.estimated_sold_value != null ? Number(item.estimated_sold_value) : null,
-    notes:              item.notes              ?? null,
-  };
+  const listingItem = listingItemFromRow(item, (item.brands as any)?.name, subtypeName);
 
   const itemDataBlock = buildItemContext(listingItem);
   const draftText     = typeof currentDraft === 'string' ? currentDraft.trim() : '';

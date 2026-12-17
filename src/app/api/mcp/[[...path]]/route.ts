@@ -88,7 +88,7 @@ import { manageListing, LISTING_ACTIONS, type ManageListingInput } from '@/lib/l
 import { getLeadsForUser, GetLeadsError, GET_LEADS_DEFAULT_LIMIT, GET_LEADS_MAX_ITEM_IDS, GET_LEADS_MAX_LIMIT } from '@/lib/analytics/leadsMcp';
 import { createOperationDraft, DRAFT_MAX_ITEMS, DRAFT_OPERATION_TYPES, type CreateOperationDraftInput } from '@/lib/operations/operationDraftService';
 import { createInventoryItem, updateInventoryItem, CONFLICT_CHECKED_FIELDS, TEXT_MODES, type CreateInventoryItemInput, type UpdateInventoryItemInput } from '@/lib/inventory/inventoryItemWriteService';
-import { HISTORICAL_METHODS, ITEM_CONDITIONS, WEIGHT_UNITS } from '@/lib/inventory/itemFields';
+import { HISTORICAL_DEFAULT_ACQUISITION_DATE, HISTORICAL_METHODS, ITEM_CONDITIONS, WEIGHT_UNITS } from '@/lib/inventory/itemFields';
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL!;
 
@@ -98,9 +98,9 @@ const weightSchema = z.object({
   unit: z.enum(WEIGHT_UNITS).describe('"lb" or "kg" — the unit actually shown/stated. Stored as kg (gram precision); returned in both.'),
 }).describe('Item weight — only from a scale reading (photo), the seller/user, or a confirmed spec. Never estimated.');
 const historicalInsertSchema = z.object({
-  // Required by the service, optional in the schema ON PURPOSE: a missing value comes back as REVIEW_REQUIRED
-  // (ask the user) instead of tempting the client to fill a required slot with a guess.
-  acquisition_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('Required: YYYY-MM-DD the user actually acquired the item (asked from the user, never guessed). Becomes the item\'s acquired date — the date of its historical acquisition operation, exactly as the inventory form\'s Historical import.'),
+  // value_in is required by the service but optional in the schema ON PURPOSE: a missing value comes back as
+  // REVIEW_REQUIRED (ask the user) instead of tempting the client to fill a required slot with a guess.
+  acquisition_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe(`YYYY-MM-DD the user acquired the item, when they state it. Only the year known → YYYY-01-01 (GT convention). Date unknown → OMIT it: GT uses the historical default ${HISTORICAL_DEFAULT_ACQUISITION_DATE} and reports acquisition_date_defaulted: true. Becomes the item's acquired date (the date of its historical acquisition operation, as the inventory form's Historical import).`),
   value_in: z.number().positive().max(10_000_000).optional().describe('Required: Value In (CAD): what the item cost / was valued at when acquired. Asked from the user, never guessed.'),
   acquisition_method: z.enum(HISTORICAL_METHODS).optional().describe('purchase → Historical Purchase, trade → Historical Trade, unknown (default) → Historical Import.'),
 });
@@ -731,7 +731,7 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         'weight / description per incoming item when known (same rules as create_inventory_item). HISTORICAL INSERT: incoming ' +
         'items never take one (the planned operation IS their acquisition when finalized — a historical acquisition would record ' +
         'it twice; sending historical_insert on an incoming item is REJECTED). An item the user ALREADY OWNS and GIVES in this deal ' +
-        'but that is not in GT yet goes in outgoing_new_items with historical_insert {acquisition_date, value_in, acquisition_method} ' +
+        'but that is not in GT yet goes in outgoing_new_items with historical_insert {value_in, acquisition_method, acquisition_date (omit if unknown → ' + `${HISTORICAL_DEFAULT_ACQUISITION_DATE} default)} ` +
         'and the inventory form\'s required facts (type, condition, purpose, estimated_sold_value): it is recorded now as owned ' +
         'existing inventory (its own historical acquisition, no cash) and planned as outgoing; it stays in inventory if the draft is ' +
         'discarded. Missing facts, a possible duplicate of an item already in GT, or a near-duplicate brand return REVIEW_REQUIRED ' +
@@ -815,8 +815,9 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         'NORMAL item (default): status new, no acquisition operation, no cash — exactly like creating it in the inventory form. ' +
         'HISTORICAL INSERT (historical_insert): for an item the user ALREADY OWNS from before they tracked it in GT — the inventory ' +
         'form\'s "Historical import": status owned plus ONE historical acquisition operation dated acquisition_date with value_in ' +
-        '(Historical Purchase / Trade / Import by acquisition_method); NO cash is posted and nothing else changes. acquisition_date and ' +
-        'value_in come from the user — never guessed, never today by default. A possible duplicate (same serial number, or same brand + ' +
+        '(Historical Purchase / Trade / Import by acquisition_method); NO cash is posted and nothing else changes. value_in comes from the user — never guessed. acquisition_date: the date the user ' +
+        `states (year only → YYYY-01-01); when unknown OMIT it and GT uses ${HISTORICAL_DEFAULT_ACQUISITION_DATE} (the result says ` +
+        'acquisition_date_defaulted: true — tell the user). The default never applies to normal items, purchases or incoming trade items. A possible duplicate (same serial number, or same brand + ' +
         'model still in inventory) returns REVIEW_REQUIRED POSSIBLE_DUPLICATE — re-send with confirm_not_duplicate: true only if the ' +
         'user confirms it is a different item. Returns `result` CREATED (item_id, item = the saved card, historical_insert, ' +
         'acquisition_date, empty_optional_fields, url) / REVIEW_REQUIRED / REJECTED (nothing written). Show `headline`, then `lines`, then ' +

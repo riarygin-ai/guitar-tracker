@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { generateListing, type PromptOverride } from '@/lib/openai';
+import { generateListing, listingItemFromRow, type PromptOverride } from '@/lib/openai';
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL!;
 const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!;
@@ -121,19 +121,7 @@ export async function POST(req: NextRequest) {
   // ── Call OpenAI ──────────────────────────────────────────────────────────────
   try {
     const { text, model, promptSnapshot, visionNotes } = await generateListing(
-      {
-        brandName:          (item.brands as any)?.name       ?? 'Unknown brand',
-        model:              item.model,
-        subtypeName:        subtypeName,
-        year:               item.year               ?? null,
-        color:              item.color              ?? null,
-        condition:          item.condition          ?? null,
-        serialNumber:       item.serial_number      ?? null,
-        estimatedSoldValue: item.estimated_sold_value != null
-                              ? Number(item.estimated_sold_value)
-                              : null,
-        notes:              item.notes              ?? null,
-      },
+      listingItemFromRow(item, (item.brands as any)?.name, subtypeName),
       channelName,
       typeof currentDraft === 'string' ? currentDraft : undefined,
       promptOverride,

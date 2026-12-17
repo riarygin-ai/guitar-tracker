@@ -31,7 +31,38 @@ export interface ListingItem {
   condition: string | null;
   serialNumber: string | null;
   estimatedSoldValue: number | null;
+  /** inventory_items.description — factual specs / features / mods / condition details / accessories: the PUBLIC source. */
+  description?: string | null;
+  /** inventory_items.weight_kg (canonical kg). */
+  weightKg?: number | null;
+  /** inventory_items.notes — PRIVATE (acquisition context, business considerations). See buildItemContext. */
   notes: string | null;
+}
+
+/**
+ * The one mapping from an inventory_items row (+ brand / type names) to the
+ * listing-generation input — shared by /api/ai/generate-listing and the admin
+ * /api/ai/debug-prompt so both always build the same prompt.
+ */
+export function listingItemFromRow(
+  row: { model: string; year?: number | null; color?: string | null; condition?: string | null; serial_number?: string | null;
+         estimated_sold_value?: number | string | null; description?: string | null; weight_kg?: number | string | null; notes?: string | null },
+  brandName: string | null | undefined,
+  subtypeName: string | null,
+): ListingItem {
+  return {
+    brandName:          brandName ?? 'Unknown brand',
+    model:              row.model,
+    subtypeName,
+    year:               row.year ?? null,
+    color:              row.color ?? null,
+    condition:          row.condition ?? null,
+    serialNumber:       row.serial_number ?? null,
+    estimatedSoldValue: row.estimated_sold_value != null ? Number(row.estimated_sold_value) : null,
+    description:        row.description ?? null,
+    weightKg:           row.weight_kg != null ? Number(row.weight_kg) : null,
+    notes:              row.notes ?? null,
+  };
 }
 
 // ── Prompts ────────────────────────────────────────────────────────────────────
@@ -42,12 +73,18 @@ Write like a knowledgeable gear enthusiast speaking to another musician — not 
 
 Information Priority:
 Use information in the following order of importance:
-1. Seller Notes — the most important source. Often contain key selling points, unique features, condition details, upgrades, accessories, history, and observations that should drive the listing. If Seller Notes contain meaningful details, prioritize them in the opening paragraph and throughout.
-2. Structured item data fields (brand, model, year, color, condition, serial number).
+1. Item Description — the most important source. The seller's factual description of this specific item: specifications, features, modifications, condition details, included accessories and manufacturer-confirmed information. If it contains meaningful details, prioritize them in the opening paragraph and throughout. (When no Item Description is given, Private Seller Notes may be provided instead — see "Private Seller Notes" below.)
+2. Structured item data fields (brand, model, year, color, condition, serial number, weight).
 3. Photo observations — use to confirm or supplement item data, not to lead the narrative.
 4. General musical instrument knowledge — use only to fill genuine gaps, never to replace seller-provided information.
 
-Do not replace seller-provided information with generic descriptions of the product category. Do not fill space with generic statements when seller notes provide specific information that makes the item more interesting.
+Do not replace seller-provided information with generic descriptions of the product category. Do not fill space with generic statements when the item description provides specific information that makes the item more interesting.
+
+Private Seller Notes (only present when the item has no Item Description):
+- They are the seller's INTERNAL notes and are never published as-is.
+- Use from them only facts about the physical item a buyer would see in a listing: specifications, features, modifications, service work, condition details and included accessories.
+- Never disclose: what the seller paid or traded, Value In, cost, profit, margins, estimated or target prices, price ranges, negotiation positions, acquisition context (who it came from, where, when, how), contact names or phone numbers, business plans or considerations, opinions about buyers or sellers, or anything marked private/internal.
+- When unsure whether a note is private, leave it out.
 
 Product Knowledge Usage:
 You may use well-established product information when it is widely documented by the manufacturer or part of the product's standard specifications. Examples of acceptable product knowledge:
@@ -96,7 +133,7 @@ Avoid these phrases and patterns:
 - "Best guitar ever." / "One of a kind." / "Minty."
 - "Priced to sell." / "Firm on price." / "Lowballers ignored."
 
-Do not describe an item using generic praise unless supported by information in the seller notes or photos.
+Do not describe an item using generic praise unless supported by information in the item description or photos.
 
 Narrative Style:
 Write in a neutral seller voice rather than first person, unless otherwise requested.
@@ -144,7 +181,7 @@ Photo Analysis (when photos are provided):
 export const LISTING_INSTRUCTIONS: Record<string, string> = {
   reverb: `Write a Reverb.com listing body (no title needed).
 Format: 2–3 focused paragraphs.
-Cover: what the instrument is and its condition, any notable details from the seller notes, what is included for shipping/case.
+Cover: what the instrument is and its condition, any notable details from the item description, what is included for shipping/case.
 Tone: professional but approachable — like a knowledgeable shop owner who has handled many instruments.
 End with a brief, natural invitation to ask questions.`,
 
@@ -159,7 +196,7 @@ Tone: casual, no filler phrases, under 120 words total.`,
   kijiji: `Write a Kijiji classified ad.
 Format: 2–3 short paragraphs — no bullet points.
 First: state what the item is and its condition in plain language.
-Middle: cover any relevant details provided (year, color, notable features from seller notes). Do not invent specs.
+Middle: cover any relevant details provided (year, color, notable features from the item description). Do not invent specs.
 End: mention asking price naturally if provided, state "firm" or "or best offer" only if price flexibility is implied by the notes; add one line about local pickup and whether shipping is possible.
 Tone: casual, honest, matter-of-fact — like a knowledgeable seller placing a newspaper ad.
 Keep it under 130 words.`,
@@ -181,8 +218,19 @@ export function buildItemContext(item: ListingItem): string {
     item.estimatedSoldValue != null
       ? `Asking price: $${item.estimatedSoldValue.toLocaleString()}`
       : 'Price: omit from the listing',
-    item.notes?.trim() ? `Seller notes: ${item.notes.trim()}` : '',
+    item.weightKg != null && item.weightKg > 0
+      ? `Weight: ${item.weightKg} kg (${Math.round((item.weightKg / 0.45359237) * 100) / 100} lb)`
+      : '',
   ];
+  // Description is the public item-information source. Notes are private:
+  // when a Description exists they are NOT sent at all (nothing private can
+  // leak); only for items without one (every item created before the
+  // Description field existed) are they sent, explicitly marked private and
+  // governed by the "Private Seller Notes" rules of SYSTEM_PROMPT.
+  const description = item.description?.trim();
+  const notes = item.notes?.trim();
+  if (description) rows.push(`Item description (public, seller-provided facts):\n${description}`);
+  else if (notes) rows.push(`Private seller notes (INTERNAL — not for publication; use only physical-item facts, per the Private Seller Notes rules):\n${notes}`);
   return rows.filter(Boolean).join('\n');
 }
 

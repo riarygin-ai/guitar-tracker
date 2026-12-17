@@ -116,6 +116,8 @@ export interface DraftHistoricalInsert {
   deal_id: number;
   deal_type: string;
   acquisition_date: string;
+  /** true = no acquisition_date was given; the historical default (HISTORICAL_DEFAULT_ACQUISITION_DATE) was used. */
+  acquisition_date_defaulted: boolean;
   value_in: number;
   cash_posted: false;
 }
@@ -270,12 +272,12 @@ async function prepareOutgoingNew(
       if (p.reason === 'BRAND_REVIEW') return reviewRequired('BRAND_REVIEW', p.message, { brand_candidates: p.candidates });
       return rejected(p.reason, p.message);
     }
-    const h = prepareHistorical(it.historical_insert, label, now);
+    const h = prepareHistorical(it.historical_insert, label, now, p.request.year);
     if (!h.ok && h.reason === 'VALIDATION_ERROR') return rejected('VALIDATION_ERROR', h.message);
     const missing = [...p.missing, ...(!h.ok && h.reason === 'MISSING' ? h.missing : [])];
     if (missing.length) {
       return reviewRequired('MISSING_REQUIRED_FIELDS',
-        `${label} (${clean(it.brand)} ${clean(it.model)}) is recorded now as existing inventory, so Guitar Tracker needs ${missing.join(', ')} (the inventory form's Historical import fields). Ask the user — never guess — then re-send the same request with the same mutation_id.`,
+        `${label} (${clean(it.brand)} ${clean(it.model)}) is recorded now as existing inventory, so Guitar Tracker needs ${missing.join(', ')} (the inventory form's Historical import fields). Ask the user — never guess — then re-send the same request with the same mutation_id.${!h.ok && h.reason === 'MISSING' && h.message ? ` ${h.message}` : ''}`,
         { missing: missing.map((m) => `outgoing_new_items[${i}].${m}`) });
     }
     if (!existing && !it.confirm_not_duplicate) {
@@ -400,8 +402,11 @@ export async function createOperationDraft(client: SupabaseClient, input: Create
     status: 'OK' | 'REPLAY'; draft_id: number; outgoing_item_ids: number[]; incoming_item_ids: number[]; lead_id: number | null;
     created_outgoing_item_ids?: number[]; historical_inserts?: { item_id: number; deal_id: number; deal_type: string; acquisition_date: string; value_in: number }[];
   };
-  const historicalInserts: DraftHistoricalInsert[] = (r.historical_inserts ?? []).map((h) => ({
-    item_id: Number(h.item_id), deal_id: Number(h.deal_id), deal_type: h.deal_type, acquisition_date: h.acquisition_date, value_in: Number(h.value_in), cash_posted: false,
+  // The RPC creates outgoing_new_items in input order, so index i is input item i.
+  const historicalInserts: DraftHistoricalInsert[] = (r.historical_inserts ?? []).map((h, i) => ({
+    item_id: Number(h.item_id), deal_id: Number(h.deal_id), deal_type: h.deal_type, acquisition_date: h.acquisition_date,
+    acquisition_date_defaulted: !clean(input.outgoing_new_items?.[i]?.historical_insert?.acquisition_date ?? null),
+    value_in: Number(h.value_in), cash_posted: false,
   }));
   const createdOut = new Set((r.created_outgoing_item_ids ?? []).map(Number));
   // REPLAY on a later attempt = this call's own earlier attempt committed (response lost): it is this call's write.
@@ -420,7 +425,7 @@ export async function createOperationDraft(client: SupabaseClient, input: Create
   if (date) lines.push(`Proposed date: ${date}`);
   if (channel || contactName) lines.push([channel?.name, contactName].filter(Boolean).join(' · '));
   if (r.lead_id) lines.push(`Lead: #${r.lead_id} (completed only when the operation is finalized)`);
-  for (const h of historicalInserts) lines.push(`Historical Insert #${h.item_id}: ${h.deal_type} · acquired ${h.acquisition_date} · Value In ${formatCad(h.value_in)} · no cash posted`);
+  for (const h of historicalInserts) lines.push(`Historical Insert #${h.item_id}: ${h.deal_type} · acquired ${h.acquisition_date}${h.acquisition_date_defaulted ? ' (default — real date unknown)' : ''} · Value In ${formatCad(h.value_in)} · no cash posted`);
   lines.push('Status: DRAFT — not completed. Finish (photos, specs, values, economics) and finalize in Guitar Tracker.');
   if (url) lines.push(url);
 

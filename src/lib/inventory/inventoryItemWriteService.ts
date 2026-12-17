@@ -135,7 +135,7 @@ export interface CreateInventoryItemResult {
   item_id?: number;
   /** The item as saved (read back). */
   item?: InventoryCard;
-  historical_insert?: { deal_id: number; deal_type: string; acquisition_date: string; value_in: number; method: string; cash_posted: false } | null;
+  historical_insert?: { deal_id: number; deal_type: string; acquisition_date: string; acquisition_date_defaulted: boolean; value_in: number; method: string; cash_posted: false } | null;
   acquisition_date?: string | null;
   /** Required fields that are still unknown (REVIEW_REQUIRED MISSING_REQUIRED_FIELDS) — ask the user; never invent them. */
   missing?: string[];
@@ -178,9 +178,12 @@ export async function createInventoryItem(client: SupabaseClient, input: CreateI
   let historical: ReturnType<typeof prepareHistorical> | null = null;
   const missing = [...prepared.missing];
   if (isHistorical) {
-    historical = prepareHistorical(input.historical_insert, 'Item', ctx.now);
+    historical = prepareHistorical(input.historical_insert, 'Item', ctx.now, prepared.request.year);
     if (!historical.ok && historical.reason === 'VALIDATION_ERROR') return createRejected('VALIDATION_ERROR', historical.message);
-    if (!historical.ok && historical.reason === 'MISSING') missing.push(...historical.missing);
+    if (!historical.ok && historical.reason === 'MISSING') {
+      missing.push(...historical.missing);
+      if (historical.message) warnings.push(historical.message);
+    }
   }
   if (missing.length) {
     return createReview('MISSING_REQUIRED_FIELDS',
@@ -216,7 +219,9 @@ export async function createInventoryItem(client: SupabaseClient, input: CreateI
   const r = data as { status: 'OK' | 'REPLAY'; item_id: number; historical: { deal_id: number; deal_type: string; acquisition_date: string; value_in: number; method: string } | null };
   const replayed = r.status === 'REPLAY' && attempts === 1;
   const card = await readInventoryCard(client, r.item_id, ctx.appOrigin);
-  const hist = r.historical ? { ...r.historical, value_in: Number(r.historical.value_in), cash_posted: false as const } : null;
+  // Defaulted = the request carried no acquisition_date (deterministic from the input, so a replay reports the same).
+  const dateDefaulted = !clean(input.historical_insert?.acquisition_date ?? null);
+  const hist = r.historical ? { ...r.historical, acquisition_date_defaulted: dateDefaulted, value_in: Number(r.historical.value_in), cash_posted: false as const } : null;
 
   const OPTIONAL: [keyof InventoryCard, string][] = [['year', 'year'], ['color', 'color'], ['serial_number', 'serial_number'], ['weight', 'weight'], ['description', 'description'], ['notes', 'notes']];
   const emptyOptional = card ? OPTIONAL.filter(([k]) => card[k] == null).map(([, n]) => n) : [];
@@ -225,7 +230,7 @@ export async function createInventoryItem(client: SupabaseClient, input: CreateI
   }
 
   const lines: string[] = card ? [itemLine(card), ...cardLines(card)] : [`Item #${r.item_id}`];
-  if (hist) lines.push(`Historical Insert: ${hist.deal_type} · acquired ${hist.acquisition_date} · Value In ${fmtCad(hist.value_in)} · no cash posted`);
+  if (hist) lines.push(`Historical Insert: ${hist.deal_type} · acquired ${hist.acquisition_date}${hist.acquisition_date_defaulted ? ' (default — real date unknown)' : ''} · Value In ${fmtCad(hist.value_in)} · no cash posted`);
   else lines.push('Status: new — a normal item; no acquisition operation and no cash were recorded (exactly like creating it in the inventory form).');
   const url = card?.url ?? itemUrl(ctx.appOrigin, r.item_id);
   if (url) lines.push(url);
