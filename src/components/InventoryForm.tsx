@@ -50,6 +50,7 @@ import {
 } from '@/lib/supabase';
 import { calculateItemProfitMetrics } from '@/lib/profit';
 import { buildItemContext } from '@/lib/itemContext';
+import { ITEM_DESCRIPTION_MAX, ITEM_WEIGHT_MAX_KG, kgToLb, weightToKg, weightView, type WeightUnit } from '@/lib/inventory/itemFields';
 import { loadItemContextHistory } from '@/lib/itemContextData';
 
 
@@ -116,6 +117,12 @@ export default function InventoryForm({
   const [allPurposes, setAllPurposes] = useState<ItemPurpose[]>([]);
   const [estimatedSoldValue, setEstimatedSoldValue] = useState('');
   const [notes, setNotes] = useState('');
+  const [description, setDescription] = useState('');
+  const [weightValue, setWeightValue] = useState('');
+  const [weightUnit, setWeightUnit] = useState<WeightUnit>('lb');
+  // Weight / description need migration 20261216000000; until it is applied the
+  // fields stay hidden and are never sent (saving keeps working unchanged).
+  const [detailFieldsSupported, setDetailFieldsSupported] = useState(false);
   const [conditionError, setConditionError] = useState<string | null>(null);
   const [purposeError, setPurposeError] = useState<string | null>(null);
   const [estimatedSoldValueError, setEstimatedSoldValueError] = useState<string | null>(null);
@@ -203,6 +210,8 @@ export default function InventoryForm({
       if (!purposesResult.error) setAllPurposes((purposesResult.data ?? []) as ItemPurpose[]);
       if (!categoriesResult.error) setAllCategories((categoriesResult.data ?? []) as ItemCategory[]);
       if (!channelsResult.error) setDealChannels((channelsResult.data ?? []) as DealChannel[]);
+      const probe = await supabase.from('inventory_items').select('weight_kg, description').limit(1);
+      setDetailFieldsSupported(!probe.error);
       setFormDataReady(true);
     }
     loadFormData();
@@ -263,6 +272,8 @@ export default function InventoryForm({
       setPurposeId(item.purpose_id ?? null);
       setEstimatedSoldValue(item.estimated_sold_value?.toString() ?? '');
       setNotes(item.notes ?? '');
+      setDescription(item.description ?? '');
+      setWeightValue(item.weight_kg != null ? String(weightUnit === 'lb' ? kgToLb(Number(item.weight_kg)) : Number(item.weight_kg)) : '');
       setSelectedBrandId(item.brand_id);
       const brand = brands.find((b) => b.id === item.brand_id);
       setBrandInput(brand?.name ?? '');
@@ -381,6 +392,21 @@ export default function InventoryForm({
       }
     }
 
+    let weightKg: number | null = null;
+    if (detailFieldsSupported && weightValue.trim()) {
+      const n = Number(weightValue);
+      weightKg = Number.isFinite(n) && n > 0 ? weightToKg(n, weightUnit) : NaN;
+      if (!Number.isFinite(weightKg) || weightKg <= 0 || weightKg > ITEM_WEIGHT_MAX_KG) {
+        setError(`Weight must be a positive number (at most ${ITEM_WEIGHT_MAX_KG} kg).`);
+        return;
+      }
+    }
+    if (detailFieldsSupported && description.trim().length > ITEM_DESCRIPTION_MAX) {
+      setError(`Description is too long (max ${ITEM_DESCRIPTION_MAX} characters).`);
+      return;
+    }
+    const detailPayload = detailFieldsSupported ? { weight_kg: weightKg, description: description.trim() || null } : {};
+
     // Historical import validation (create mode only)
     if (!itemId && historicalImport) {
       if (!histAcquisitionDate) {
@@ -443,6 +469,9 @@ export default function InventoryForm({
       if (selectedTagIds.length > 0) {
         await setItemTags(rpcResult.data.item_id, selectedTagIds);
       }
+      if (detailFieldsSupported && (detailPayload.weight_kg != null || detailPayload.description)) {
+        await updateInventoryItem(rpcResult.data.item_id, { id: rpcResult.data.item_id, ...detailPayload });
+      }
       // Standalone form: navigate to inventory
       if (!hideHeader) {
         router.push(backHref ?? '/inventory');
@@ -457,7 +486,7 @@ export default function InventoryForm({
       setBrandInput(''); setSelectedBrandId(null);
       setSelectedSubtypeId(null);
       setModel(''); setSerialNumber(''); setYear(''); setColor('');
-      setCondition(''); setPurposeId(null); setEstimatedSoldValue(''); setNotes('');
+      setCondition(''); setPurposeId(null); setEstimatedSoldValue(''); setNotes(''); setDescription(''); setWeightValue('');
       setConditionError(null); setPurposeError(null); setEstimatedSoldValueError(null);
       setHistoricalImport(false); setHistAcquisitionMethod('unknown'); setHistAcquisitionDate(''); setHistValueIn('');
       setSelectedTagIds([]);
@@ -478,6 +507,7 @@ export default function InventoryForm({
       purpose_id: purposeId,
       estimated_sold_value: estimatedSoldValue ? Number(estimatedSoldValue) : null,
       notes: notes.trim() || null,
+      ...detailPayload,
       sold_date: existingItem?.sold_date ?? null,
       status: existingItem?.status ?? 'new',
     };
@@ -555,6 +585,8 @@ export default function InventoryForm({
     setPurposeId(null);
     setEstimatedSoldValue('');
     setNotes('');
+    setDescription('');
+    setWeightValue('');
     setConditionError(null);
     setPurposeError(null);
     setEstimatedSoldValueError(null);
@@ -775,6 +807,47 @@ export default function InventoryForm({
         />
       </div>
 
+      {/* Weight (stored in kg; entered in lb or kg) */}
+      {detailFieldsSupported && (
+        <div className="space-y-1.5">
+          <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">Weight</label>
+          <div className="flex gap-2">
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              value={weightValue}
+              onChange={(e) => setWeightValue(e.target.value)}
+              disabled={disabled}
+              placeholder={weightUnit === 'lb' ? 'e.g. 8.2' : 'e.g. 3.7'}
+              className={inputClass}
+              data-testid="item-weight"
+            />
+            <select
+              value={weightUnit}
+              onChange={(e) => {
+                const next = e.target.value as WeightUnit;
+                const n = Number(weightValue);
+                if (weightValue.trim() && Number.isFinite(n) && n > 0 && next !== weightUnit) {
+                  const kg = weightToKg(n, weightUnit);
+                  setWeightValue(String(next === 'lb' ? kgToLb(kg) : kg));
+                }
+                setWeightUnit(next);
+              }}
+              disabled={disabled}
+              className="h-10 w-20 shrink-0 rounded-xl border border-slate-200 bg-white px-2 text-sm text-slate-900 outline-none dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100"
+              aria-label="Weight unit"
+            >
+              <option value="lb">lb</option>
+              <option value="kg">kg</option>
+            </select>
+          </div>
+          {weightValue.trim() && Number(weightValue) > 0 && (
+            <p className="text-xs text-slate-500 dark:text-slate-400">{weightView(weightToKg(Number(weightValue), weightUnit))?.display}</p>
+          )}
+        </div>
+      )}
+
       {/* Condition */}
       <div className="space-y-1.5">
         <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
@@ -837,6 +910,23 @@ export default function InventoryForm({
           ? <p className="text-xs text-rose-600 dark:text-rose-400">{estimatedSoldValueError}</p>
           : <p className="text-xs text-slate-500 dark:text-slate-400">Estimated values help track potential returns.</p>}
       </div>
+
+      {/* Description — factual specs / what is included */}
+      {detailFieldsSupported && (
+        <div className="space-y-1.5 sm:col-span-2">
+          <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">Description</label>
+          <textarea
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            disabled={disabled}
+            placeholder="Specs and what is included, e.g. HSH, locking tremolo, original case"
+            rows={3}
+            maxLength={ITEM_DESCRIPTION_MAX}
+            className="w-full resize-none rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-slate-400 focus:ring-2 focus:ring-slate-100 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100 dark:focus:ring-slate-600"
+            data-testid="item-description"
+          />
+        </div>
+      )}
 
       {/* Notes */}
       <div className="space-y-1.5 sm:col-span-2">

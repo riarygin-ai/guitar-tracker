@@ -14,6 +14,7 @@
 // classified.
 
 import type { InventoryItem } from '@/types';
+import { weightView } from './inventory/itemFields';
 import { fmtCad, formatOfferSummary, leadChannelLabel, outcomeReasonLabel, OFFER_TYPE_LABEL, QUALITY_LABEL, STATUS_LABEL } from './leads/leadFormat';
 import type { LeadRow, LeadStatus } from './leads/leadTypes';
 import { LEAD_QUALITIES, LEAD_STATUSES, OFFER_TYPES } from './leads/leadTypes';
@@ -306,6 +307,7 @@ export function buildItemContext(item: InventoryItem, related: ItemContextRelate
   pushLine(header, 'Year', item.year);
   pushLine(header, 'Color', item.color);
   pushLine(header, 'Serial Number', item.serial_number);
+  pushLine(header, 'Weight', weightView(item.weight_kg)?.display);
   pushLine(header, 'Category', related.categoryName);
   pushLine(header, 'Type', related.typeName);
   pushLine(header, 'Purpose', related.purposeName);
@@ -347,6 +349,10 @@ export function buildItemContext(item: InventoryItem, related: ItemContextRelate
   const asOf = related.asOfDate ?? localToday();
   sections.push(...listingHistorySection(related.listingCycles ?? [], asOf));
   sections.push(...leadsSection(related.leads ?? []));
+
+  if (item.description && item.description.trim()) {
+    sections.push('', 'DESCRIPTION', item.description.trim());
+  }
 
   if (item.notes && item.notes.trim()) {
     sections.push('', 'NOTES', item.notes.trim());

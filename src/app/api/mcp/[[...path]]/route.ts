@@ -1,4 +1,4 @@
-// Remote MCP server for Guitar Tracker — exactly sixteen tools: twelve read-only
+// Remote MCP server for Guitar Tracker — exactly eighteen tools: twelve read-only
 // (search_inventory, get_item_context, get_inventory_analysis,
 // get_lead_activity, find_contact_history, get_leads, get_operations_analysis,
 // get_operation_context, get_deal_chain, and — MCP analytics phase 1,
@@ -15,8 +15,12 @@
 // card uses) and one operation-draft WRITE tool (create_operation_draft —
 // src/lib/operations/operationDraftService.ts, writing only through the
 // SECURITY INVOKER create_operation_draft RPC: a planned Buy / Sell / Trade
-// with no completed-operation effect, finalized later in the GT UI); no
-// service_role anywhere in this route. Built on Supabase's official
+// with no completed-operation effect, finalized later in the GT UI) and two
+// inventory item WRITE tools (create_inventory_item, update_inventory_item —
+// src/lib/inventory/inventoryItemWriteService.ts, writing only through the
+// SECURITY INVOKER create_inventory_item_v1 / update_inventory_item_v1 RPCs,
+// 20261216000000; field rules shared with create_operation_draft in
+// src/lib/inventory/itemFields.ts); no service_role anywhere in this route. Built on Supabase's official
 // OAuth 2.1 / MCP authentication middleware (NOT a custom /authorize,
 // /token, client registry, or JWT implementation — Supabase Auth's own
 // OAuth 2.1 server issues and verifies every token; see
@@ -83,8 +87,28 @@ import { AGENT_EVENT_TYPES, LEAD_CHANNELS, LEAD_STAGES, LEAD_STATUSES, renderLea
 import { manageListing, LISTING_ACTIONS, type ManageListingInput } from '@/lib/listings/listingWriteService';
 import { getLeadsForUser, GetLeadsError, GET_LEADS_DEFAULT_LIMIT, GET_LEADS_MAX_ITEM_IDS, GET_LEADS_MAX_LIMIT } from '@/lib/analytics/leadsMcp';
 import { createOperationDraft, DRAFT_MAX_ITEMS, DRAFT_OPERATION_TYPES, type CreateOperationDraftInput } from '@/lib/operations/operationDraftService';
+import { createInventoryItem, updateInventoryItem, CONFLICT_CHECKED_FIELDS, TEXT_MODES, type CreateInventoryItemInput, type UpdateInventoryItemInput } from '@/lib/inventory/inventoryItemWriteService';
+import { HISTORICAL_METHODS, ITEM_CONDITIONS, WEIGHT_UNITS } from '@/lib/inventory/itemFields';
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL!;
+
+// ── Shared inventory item field schemas (create_inventory_item, update_inventory_item, create_operation_draft) ──
+const weightSchema = z.object({
+  value: z.number().positive().max(1200).describe('The number as read, e.g. 8.2.'),
+  unit: z.enum(WEIGHT_UNITS).describe('"lb" or "kg" — the unit actually shown/stated. Stored as kg (gram precision); returned in both.'),
+}).describe('Item weight — only from a scale reading (photo), the seller/user, or a confirmed spec. Never estimated.');
+const historicalInsertSchema = z.object({
+  // Required by the service, optional in the schema ON PURPOSE: a missing value comes back as REVIEW_REQUIRED
+  // (ask the user) instead of tempting the client to fill a required slot with a guess.
+  acquisition_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('Required: YYYY-MM-DD the user actually acquired the item (asked from the user, never guessed). Becomes the item\'s acquired date — the date of its historical acquisition operation, exactly as the inventory form\'s Historical import.'),
+  value_in: z.number().positive().max(10_000_000).optional().describe('Required: Value In (CAD): what the item cost / was valued at when acquired. Asked from the user, never guessed.'),
+  acquisition_method: z.enum(HISTORICAL_METHODS).optional().describe('purchase → Historical Purchase, trade → Historical Trade, unknown (default) → Historical Import.'),
+});
+const ITEM_SOURCES_GUIDANCE =
+  'Facts may come from: user-provided photos (a serial number visible on the headstock/neck plate/label, a scale reading showing the ' +
+  'weight, the finish, visible condition), seller messages, the user\'s own statements, and manufacturer specifications confirmed by ' +
+  'reliable evidence. NEVER invent or estimate a serial number, weight, year, spec, condition detail or accessory — omit what is not ' +
+  'known (unknown optional facts stay empty and can be added later).';
 const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!;
 
 function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer {
@@ -123,7 +147,10 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
     'get_item_context',
     {
       description:
-        'Returns the authoritative Guitar Tracker context for one inventory item as JSON: item_context ' +
+        'Returns the authoritative Guitar Tracker context for one inventory item as JSON: `item` (the structured inventory card — ' +
+        'brand, model, year, color, serial_number, category/type, condition, purpose, estimated_sold_value, weight {kg, lb}, ' +
+        'description, notes, tags, status, acquired_date, historical_acquisition, url — exactly the fields create_inventory_item / ' +
+        'update_inventory_item write; read it before updating), item_context ' +
         '(brand/model/condition, financials, acquired/sold dates, complete listing history with price and Trade changes — the same ' +
         'assembly as the app\'s "Copy Item Context") plus every lead on the item with its COMPLETE legacy notes ' +
         '(never truncated), current snapshot (peak_stage, status/outcome, negotiation_rounds, responsiveness incl. ' +
@@ -140,7 +167,7 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async ({ item_id, lead_id, full_history }) => buildItemContextToolResult(supabase, { item_id, lead_id, full_history }),
+    async ({ item_id, lead_id, full_history }) => buildItemContextToolResult(supabase, { item_id, lead_id, full_history }, undefined, { appOrigin }),
   );
 
   server.registerTool(
@@ -701,10 +728,18 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         'resale estimate; a range ("C$300–400") goes in notes as text. Cash: cash_received = cash the user receives, ' +
         'cash_paid = cash the user pays (planning terms only). Value In / Value Out are NOT set here — the user allocates them ' +
         'in GT. occurred_on = the planned date (may be in the future). Meeting place/time and "not confirmed yet" go in notes. ' +
+        'weight / description per incoming item when known (same rules as create_inventory_item). HISTORICAL INSERT: incoming ' +
+        'items never take one (the planned operation IS their acquisition when finalized — a historical acquisition would record ' +
+        'it twice; sending historical_insert on an incoming item is REJECTED). An item the user ALREADY OWNS and GIVES in this deal ' +
+        'but that is not in GT yet goes in outgoing_new_items with historical_insert {acquisition_date, value_in, acquisition_method} ' +
+        'and the inventory form\'s required facts (type, condition, purpose, estimated_sold_value): it is recorded now as owned ' +
+        'existing inventory (its own historical acquisition, no cash) and planned as outgoing; it stays in inventory if the draft is ' +
+        'discarded. Missing facts, a possible duplicate of an item already in GT, or a near-duplicate brand return REVIEW_REQUIRED ' +
+        '(nothing written; ask, then re-send with the same mutation_id). ' +
         'contact_name: the other party; the matching open lead on an outgoing item is attached automatically when exactly one ' +
         'matches (or pass lead_id) — it is only completed at finalization. Contact city/phone are NOT taken here: record them ' +
-        'with record_lead_interaction. Returns result CREATED (draft_id, incoming_item_ids, outgoing_item_ids, url) or ' +
-        'REJECTED (reason + message; nothing written). Show `headline`, then `lines`, then any `warnings`. mutation_id: ONE ' +
+        'with record_lead_interaction. Returns result CREATED (draft_id, incoming_item_ids, outgoing_item_ids, historical_inserts, url), ' +
+        'REVIEW_REQUIRED or REJECTED (reason + message; nothing written). Show `headline`, then `lines`, then any `warnings`. mutation_id: ONE ' +
         'new UUID per draft; reuse it on retries (a retry never creates a second draft or second set of items).',
       inputSchema: z.object({
         mutation_id: z.string().uuid().describe('One new UUID per draft; reuse it for retries.'),
@@ -714,7 +749,7 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
         contact_name: z.string().trim().min(1).max(200).optional().describe('The other party\'s name exactly as shown, e.g. "A.P. Ordonez".'),
         lead_id: z.number().int().positive().optional().describe('The winning lead, if known (a lead on one of the outgoing items).'),
         outgoing_item_ids: z.array(z.number().int().positive()).max(DRAFT_MAX_ITEMS).optional().describe('Existing items the user gives (TRADE / SELL).'),
-        incoming_items: z.array(z.object({
+        incoming_items: z.array(z.looseObject({
           brand: z.string().trim().min(1).max(100),
           model: z.string().trim().min(1).max(200),
           year: z.number().int().min(1900).max(2100).optional(),
@@ -724,11 +759,32 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
           condition: z.enum(['Mint', 'Excellent', 'Very Good', 'Good', 'Fair']).optional(),
           purpose: z.string().trim().min(1).max(40).optional().describe('Business, Personal or Hybrid — only if the user said so.'),
           serial_number: z.string().trim().min(1).max(100).optional(),
-          description: z.string().trim().min(1).max(2000).optional().describe('Factual specs / what is included, e.g. "HSH, locking tremolo. Gigbag."'),
+          description: z.string().trim().min(1).max(4000).optional().describe('Factual specs / what is included, e.g. "HSH, locking tremolo. Gigbag." (saved as the item description).'),
+          weight: weightSchema.optional(),
+          confirm_new_brand: z.boolean().optional().describe('Only after REVIEW_REQUIRED BRAND_REVIEW, when the user confirmed it is a different, new brand.'),
           estimated_sold_value: z.number().positive().max(10_000_000).optional().describe('A single explicit resale estimate (CAD). Ranges go in notes.'),
           notes: z.string().trim().min(1).max(2000).optional().describe('Seller claims, working estimate ranges, anything else known.'),
           tags: z.array(z.string().trim().min(1).max(60)).max(10).optional().describe('Existing GT tag names only.'),
-        })).max(DRAFT_MAX_ITEMS).optional().describe('Items the user receives (TRADE / BUY) — created as NEW inventory items.'),
+        })).max(DRAFT_MAX_ITEMS).optional().describe('Items the user receives (TRADE / BUY) — created as NEW inventory items. Never a Historical Insert.'),
+        outgoing_new_items: z.array(z.object({
+          brand: z.string().trim().min(1).max(100),
+          model: z.string().trim().min(1).max(200),
+          year: z.number().int().min(1900).max(2100).optional(),
+          color: z.string().trim().min(1).max(80).optional(),
+          category: z.string().trim().min(1).max(80).optional(),
+          type: z.string().trim().min(1).max(80).optional().describe('Required: GT type, e.g. Electric Guitar, Pedal, Head.'),
+          condition: z.enum(ITEM_CONDITIONS).optional().describe('Required (from the user).'),
+          purpose: z.string().trim().min(1).max(40).optional().describe('Required: Business, Personal or Hybrid — from the user.'),
+          serial_number: z.string().trim().min(1).max(100).optional(),
+          weight: weightSchema.optional(),
+          estimated_sold_value: z.number().positive().max(10_000_000).optional().describe('Required: one explicit resale estimate (CAD).'),
+          description: z.string().trim().min(1).max(4000).optional(),
+          notes: z.string().trim().min(1).max(4000).optional(),
+          tags: z.array(z.string().trim().min(1).max(60)).max(10).optional(),
+          historical_insert: historicalInsertSchema,
+          confirm_new_brand: z.boolean().optional(),
+          confirm_not_duplicate: z.boolean().optional().describe('Only after REVIEW_REQUIRED POSSIBLE_DUPLICATE, when the user confirmed it is a different physical item.'),
+        })).max(DRAFT_MAX_ITEMS).optional().describe('Items the user GIVES (TRADE / SELL) that are NOT in Guitar Tracker yet — existing inventory, recorded now as owned Historical Inserts and planned as outgoing. Search first: an item already in GT goes in outgoing_item_ids.'),
         cash_paid: z.number().min(0).max(10_000_000).optional().describe('Cash the user pays (CAD).'),
         cash_received: z.number().min(0).max(10_000_000).optional().describe('Cash the user receives (CAD).'),
         notes: z.string().trim().min(1).max(4000).optional().describe('Deal notes: meeting place/time, what is still unconfirmed, context.'),
@@ -737,6 +793,112 @@ function buildMcpServer(supabase: SupabaseClient, appOrigin: string): McpServer 
     },
     async (input) => {
       const result = await createOperationDraft(supabase, input as CreateOperationDraftInput, { source: 'MCP', clientLabel: clientLabel(), appOrigin });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], ...(result.result === 'REJECTED' ? { isError: true } : {}) };
+    },
+  );
+  // ── Inventory item writes ──────────────────────────────────────────────
+  server.registerTool(
+    'create_inventory_item',
+    {
+      description:
+        'WRITE TOOL. Creates ONE inventory item in Guitar Tracker WITHOUT any Buy / Sell / Trade draft — e.g. the user sends guitar ' +
+        'photos and details and says "add this to my inventory". For an item they are about to receive in a deal use ' +
+        'create_operation_draft instead; to change an existing item use update_inventory_item. Search first (search_inventory): never ' +
+        'create a second record of an item already in GT. ' + ITEM_SOURCES_GUIDANCE + ' ' +
+        'Required — the same fields the GT inventory form requires: brand, model, type (GT type, optionally with category: Guitars / ' +
+        'Electric Guitar, Pedals / Pedal, Amps / Head …), condition, purpose, estimated_sold_value; missing ones return REVIEW_REQUIRED ' +
+        'MISSING_REQUIRED_FIELDS with `missing` — ask the user (condition/purpose/estimate are the user\'s call), then re-send the same ' +
+        'request with the SAME mutation_id plus the values. Optional: year, color (finish), serial_number, weight {value, unit lb|kg}, ' +
+        'description (specs / what is included: "HSH, locking tremolo, OHSC"), notes (seller claims, history, estimate ranges), tags ' +
+        '(existing GT tags only, e.g. "Original Case", "Gig Bag", "COA"). Brand, type, purpose, condition and tags must match GT ' +
+        'reference data (an invalid one is REJECTED with the valid options); a brand close to an existing one returns BRAND_REVIEW. ' +
+        'NORMAL item (default): status new, no acquisition operation, no cash — exactly like creating it in the inventory form. ' +
+        'HISTORICAL INSERT (historical_insert): for an item the user ALREADY OWNS from before they tracked it in GT — the inventory ' +
+        'form\'s "Historical import": status owned plus ONE historical acquisition operation dated acquisition_date with value_in ' +
+        '(Historical Purchase / Trade / Import by acquisition_method); NO cash is posted and nothing else changes. acquisition_date and ' +
+        'value_in come from the user — never guessed, never today by default. A possible duplicate (same serial number, or same brand + ' +
+        'model still in inventory) returns REVIEW_REQUIRED POSSIBLE_DUPLICATE — re-send with confirm_not_duplicate: true only if the ' +
+        'user confirms it is a different item. Returns `result` CREATED (item_id, item = the saved card, historical_insert, ' +
+        'acquisition_date, empty_optional_fields, url) / REVIEW_REQUIRED / REJECTED (nothing written). Show `headline`, then `lines`, then ' +
+        '`warnings`. Photos are uploaded by the user in GT (url). mutation_id: ONE new UUID per item; reuse it on retries (a retry never ' +
+        'creates a second item).',
+      inputSchema: z.looseObject({
+        mutation_id: z.string().uuid().describe('One new UUID per new item; reuse it for retries and for the follow-up after REVIEW_REQUIRED.'),
+        brand: z.string().trim().min(1).max(100).describe('Brand as in GT, e.g. "Fender", "Gibson", "Boss".'),
+        model: z.string().trim().min(1).max(200).describe('Model, e.g. "American Professional II Telecaster".'),
+        category: z.string().trim().min(1).max(80).optional().describe('GT category, e.g. Guitars, Pedals, Amps, Parts.'),
+        type: z.string().trim().min(1).max(80).optional().describe('GT type (required), e.g. Electric Guitar, Bass, Acoustic Guitar, Pedal, Head, Combo, Cabinet.'),
+        year: z.number().int().min(1900).max(2100).optional().describe('Production year — only if known (serial decode confirmed, seller/user stated, label).'),
+        color: z.string().trim().min(1).max(80).optional().describe('Color / finish, e.g. "Daphne Blue".'),
+        condition: z.enum(ITEM_CONDITIONS).optional().describe('Required (ask the user if not given).'),
+        purpose: z.string().trim().min(1).max(40).optional().describe('Required: Business, Personal or Hybrid — from the user.'),
+        serial_number: z.string().trim().min(1).max(100).optional().describe('Exactly as shown (photo / seller / user). Never invented.'),
+        weight: weightSchema.optional(),
+        estimated_sold_value: z.number().positive().max(10_000_000).optional().describe('Required: one explicit resale estimate (CAD). A range goes in notes.'),
+        description: z.string().trim().min(1).max(4000).optional().describe('Factual specs / what is included.'),
+        notes: z.string().trim().min(1).max(4000).optional().describe('Seller claims, history, estimate ranges, anything else known.'),
+        tags: z.array(z.string().trim().min(1).max(60)).max(10).optional().describe('Existing GT tag names only.'),
+        historical_insert: historicalInsertSchema.optional().describe('Only for an item the user already owns from before GT tracking (see description). Omit for a normal new item.'),
+        confirm_new_brand: z.boolean().optional().describe('Only after REVIEW_REQUIRED BRAND_REVIEW, when the user confirmed it is a different, new brand.'),
+        confirm_not_duplicate: z.boolean().optional().describe('Only after REVIEW_REQUIRED POSSIBLE_DUPLICATE, when the user confirmed it is a different physical item.'),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (input) => {
+      const result = await createInventoryItem(supabase, input as unknown as CreateInventoryItemInput, { source: 'MCP', clientLabel: clientLabel(), appOrigin });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], ...(result.result === 'REJECTED' ? { isError: true } : {}) };
+    },
+  );
+
+  server.registerTool(
+    'update_inventory_item',
+    {
+      description:
+        'WRITE TOOL. Updates fields of ONE existing inventory item (item_id from search_inventory / get_item_context — read the item ' +
+        'with get_item_context first). PARTIAL: only the fields you send change; omitted fields stay exactly as they are (never resend ' +
+        'unchanged or unknown values). ' + ITEM_SOURCES_GUIDANCE + ' Editable: brand, model, year, color, type (+category), condition, ' +
+        'purpose, serial_number, weight {value, unit lb|kg}, estimated_sold_value, description, notes, tags. Clearing: null clears ' +
+        'year, color, serial_number, weight, description, notes; brand, model, type, condition, purpose and estimated_sold_value are ' +
+        'required in GT and cannot be cleared. description / notes take {mode, text}: "append" adds a new paragraph and never destroys ' +
+        'existing text (use it for newly learned facts); "replace" overwrites. Tags: tags_add / tags_remove by name (existing GT tags ' +
+        'only) — other tags stay untouched. CONFLICTS: changing or clearing a STORED non-empty brand, model, year, color, serial_number ' +
+        'or weight, or replacing/clearing existing description/notes, returns REVIEW_REQUIRED CONFLICTING_VALUE (nothing written) ' +
+        'unless that field is listed in confirm_overwrite — include it only when the user explicitly asked to change/correct that ' +
+        'value (then it applies in one call), otherwise ask first and re-send with the same mutation_id. Filling an EMPTY field, and ' +
+        'changing condition / purpose / estimated_sold_value / type, apply directly. NOT editable here: status, sold date, cost / Value ' +
+        'In / acquisition date, expenses, realized profit, cash, listings (manage_listing), leads (record_lead_interaction) — sending ' +
+        'them is REJECTED PROTECTED_FIELD. Several fields can change in one call (all-or-nothing). Returns `result` APPLIED (changes: ' +
+        'field before → after from the SAVED item, tags_added/removed, item = the saved card, url) / NO_CHANGE / REVIEW_REQUIRED / ' +
+        'REJECTED. Show `headline`, then `lines`. mutation_id: ONE new UUID per logical update; reuse it on retries (an append is ' +
+        'never applied twice).',
+      inputSchema: z.looseObject({
+        mutation_id: z.string().uuid().describe('One new UUID per logical update; reuse it for retries and for the follow-up after REVIEW_REQUIRED.'),
+        item_id: z.number().int().positive().describe('The inventory item id (from search_inventory / get_item_context).'),
+        brand: z.string().trim().min(1).max(100).optional(),
+        model: z.string().trim().min(1).max(200).optional(),
+        year: z.number().int().min(1900).max(2100).nullable().optional().describe('null clears.'),
+        color: z.string().trim().min(1).max(80).nullable().optional().describe('Color / finish. null clears.'),
+        category: z.string().trim().min(1).max(80).optional().describe('Only together with type.'),
+        type: z.string().trim().min(1).max(80).optional().describe('GT type, e.g. Electric Guitar, Pedal, Head.'),
+        condition: z.enum(ITEM_CONDITIONS).optional(),
+        purpose: z.string().trim().min(1).max(40).optional().describe('Business, Personal or Hybrid.'),
+        serial_number: z.string().trim().min(1).max(100).nullable().optional().describe('Exactly as shown. null clears.'),
+        weight: weightSchema.nullable().optional().describe('null clears.'),
+        estimated_sold_value: z.number().positive().max(10_000_000).optional().describe('One explicit resale estimate (CAD).'),
+        description: z.object({ mode: z.enum(TEXT_MODES), text: z.string().trim().min(1).max(4000) }).nullable().optional()
+          .describe('{mode: "append"|"replace", text}; null clears.'),
+        notes: z.object({ mode: z.enum(TEXT_MODES), text: z.string().trim().min(1).max(10000) }).nullable().optional()
+          .describe('{mode: "append"|"replace", text}; null clears.'),
+        tags_add: z.array(z.string().trim().min(1).max(60)).max(10).optional().describe('Existing GT tag names to add.'),
+        tags_remove: z.array(z.string().trim().min(1).max(60)).max(10).optional().describe('Tag names to remove.'),
+        confirm_overwrite: z.array(z.enum(CONFLICT_CHECKED_FIELDS)).optional()
+          .describe('Fields whose existing value the user explicitly asked to change / replace / clear.'),
+        confirm_new_brand: z.boolean().optional().describe('Only after REVIEW_REQUIRED BRAND_REVIEW, when the user confirmed it is a different, new brand.'),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (input) => {
+      const result = await updateInventoryItem(supabase, input as unknown as UpdateInventoryItemInput, { source: 'MCP', clientLabel: clientLabel(), appOrigin });
       return { content: [{ type: 'text', text: JSON.stringify(result) }], ...(result.result === 'REJECTED' ? { isError: true } : {}) };
     },
   );

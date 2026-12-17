@@ -91,9 +91,12 @@ function structureChecks() {
   console.log('\n[S1 — MCP tool contract]');
   const route = src('src/app/api/mcp/[[...path]]/route.ts');
   const i = route.indexOf("'create_operation_draft'");
-  const block = route.slice(i, route.indexOf('return server;', i));
+  const nextTool = route.indexOf('registerTool(', i + 30);
+  const block = route.slice(i, nextTool > 0 ? nextTool : route.indexOf('return server;', i));
   check('create_operation_draft registered', i > 0);
-  check('no standalone create_inventory_item tool', !/registerTool\(\s*'create_inventory_item'/.test(route));
+  // 2026-12-16: standalone item creation is its own tool (create_inventory_item), never folded into the draft tool.
+  check('standalone item creation is a separate tool (create_inventory_item), not part of create_operation_draft', /registerTool\(\s*'create_inventory_item'/.test(route) && !/registerTool\(\s*'create_inventory_item'/.test(block));
+  check('incoming items never declare historical_insert; outgoing_new_items require it', !/incoming_items:[\s\S]*?historical_insert[\s\S]*?outgoing_new_items/.test(block) && /outgoing_new_items:[\s\S]*?historical_insert:\s*historicalInsertSchema,/.test(block));
   check('no finalize / complete input in the schema', !/\b(finalize|complete|completed|status)\s*:\s*z\./.test(block));
   check('requires a UUID mutation_id; no user/owner id', /mutation_id:\s*z\.string\(\)\.uuid\(\)/.test(block) && !/user_id|owner_id|account_id/.test(block));
   check('annotated write, non-destructive, idempotent', /readOnlyHint:\s*false,\s*destructiveHint:\s*false,\s*idempotentHint:\s*true/.test(block));
@@ -104,8 +107,9 @@ function structureChecks() {
 
   console.log('\n[S2 — service never writes completed-operation tables]');
   const svc = src('src/lib/operations/operationDraftService.ts');
-  check('service writes only through the create_operation_draft RPC', (svc.match(/\.rpc\(/g) ?? []).length === 1 && /\.rpc\('create_operation_draft'/.test(svc) && !/\.from\([^)]*\)\s*\.(insert|update|upsert|delete)\(/.test(svc));
-  check('service uses the shared executeIdempotentMutation', /executeIdempotentMutation\(\s*'create_operation_draft'/.test(svc));
+  check('service writes only through create_operation_draft_v2 (+ the unchanged v1 as pre-migration fallback)', (svc.match(/\.rpc\(/g) ?? []).length === 2 && /\.rpc\('create_operation_draft_v2'/.test(svc) && /\.rpc\('create_operation_draft'/.test(svc) && !/\.from\([^)]*\)\s*\.(insert|update|upsert|delete)\(/.test(svc));
+  check('service uses the shared executeIdempotentMutation', /executeIdempotentMutation\(\s*'create_operation_draft_v2'/.test(svc) && /executeIdempotentMutation\(\s*'create_operation_draft'/.test(svc));
+  check('item field rules come from the shared itemFields module (no private copy)', /from '\.\.\/inventory\/itemFields'/.test(svc) && !/function prepareIncoming/.test(svc));
   check('service never references service_role', !/service_role|SERVICE_ROLE/.test(svc));
 
   console.log('\n[S3 — UI: one operation form, create + draft mode]');
@@ -311,7 +315,7 @@ async function main() {
     check('4. exactly 3 incoming items created', [ib, ds, dod].every(Boolean) && new Set(r1.incoming_item_ids).size === 3);
     check('5. incoming items have status NEW', [ib, ds, dod].every((x) => x.status === 'new'));
     check('unknowns stay empty — year, condition, purpose, serial, estimated value (no placeholders)', [ib, ds, dod].every((x) => x.year === null && x.condition === null && x.purpose_id === null && x.serial_number === null && x.estimated_sold_value === null));
-    check('Ibanez: Electric Guitar, Blue, description + notes in item notes', ib.item_subtype_id === subId('Electric Guitar') && ib.color === 'Blue' && /HSH pickup/.test(ib.notes as string) && /tremolo works/.test(ib.notes as string) && /300–400/.test(ib.notes as string));
+    check('Ibanez: Electric Guitar, Blue, description in the description field, notes in notes (2026-12-16)', ib.item_subtype_id === subId('Electric Guitar') && ib.color === 'Blue' && /HSH pickup/.test(ib.description as string) && !/HSH pickup/.test(ib.notes as string) && /tremolo works/.test(ib.notes as string) && /300–400/.test(ib.notes as string), ib);
     check('DS-1 / FX75-B: type Pedal, original type text kept in notes', ds.item_subtype_id === subId('Pedal') && dod.item_subtype_id === subId('Pedal') && /Type: Distortion pedal/.test(ds.notes as string) && /Type: Flanger pedal/.test(dod.notes as string));
     const dodBrand = (await admin.from('brands').select('name').eq('id', dod.brand_id as number).single()).data;
     check('DOD brand resolved / created (same as the inventory form)', dodBrand?.name?.toLowerCase() === 'dod');
@@ -348,7 +352,7 @@ async function main() {
     check('same mutation_id + different request → REJECTED MUTATION_ID_REUSED, nothing written', reused.result === 'REJECTED' && reused.reason === 'MUTATION_ID_REUSED', reused);
     const calls: unknown[] = [];
     const lostKey = uuid();
-    const lost = await draft(lostOnce(cA, 'create_operation_draft', calls), { operation_type: 'BUY', occurred_on: '2026-10-30', channel: 'Kijiji', incoming_items: [{ brand: 'Ibanez', model: 'Lost Response RG (OD)' }], cash_paid: 250, mutation_id: lostKey });
+    const lost = await draft(lostOnce(cA, 'create_operation_draft_v2', calls), { operation_type: 'BUY', occurred_on: '2026-10-30', channel: 'Kijiji', incoming_items: [{ brand: 'Ibanez', model: 'Lost Response RG (OD)' }], cash_paid: 250, mutation_id: lostKey });
     check('lost response after commit → retried with the SAME request (same mutation_id) → this call\'s own draft, not "replayed"', lost.result === 'CREATED' && !lost.replayed && calls.length === 2 && JSON.stringify(calls[0]) === JSON.stringify(calls[1]) && (calls[0] as { p_request: { mutation_id: string } }).p_request.mutation_id === lostKey, { lost, n: calls.length });
     check('lost response: exactly one draft + one item for that mutation', ((await admin.from('operation_drafts').select('id').eq('mutation_id', lostKey)).data ?? []).length === 1 && ((await admin.from('inventory_items').select('id').eq('model', 'Lost Response RG (OD)')).data ?? []).length === 1);
 

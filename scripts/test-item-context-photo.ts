@@ -74,7 +74,7 @@ async function main() {
   console.log('\n[S — wiring]');
   const route = fs.readFileSync(path.join(root, 'src/app/api/mcp/[[...path]]/route.ts'), 'utf8');
   const mod = fs.readFileSync(path.join(root, 'src/lib/analytics/itemContextToolResult.ts'), 'utf8');
-  check('route get_item_context delegates to buildItemContextToolResult with the request-scoped client', /async \(\{ item_id, lead_id, full_history \}\) => buildItemContextToolResult\(supabase, \{ item_id, lead_id, full_history \}\)/.test(route));
+  check('route get_item_context delegates to buildItemContextToolResult with the request-scoped client', /async \(\{ item_id, lead_id, full_history \}\) => buildItemContextToolResult\(supabase, \{ item_id, lead_id, full_history \}(, undefined, \{ appOrigin \})?\)/.test(route));
   check('photo path creates / returns no URL and uses no service_role', !/getPublicUrl|createSignedUrl|SERVICE_ROLE|serviceClient|https?:\/\//.test(mod.replace(/\/\/.*$/gm, '')));
   check('same photo pick as the UI (is_main first, then sort_order), single row', mod.includes(".order('is_main', { ascending: false })") && mod.includes(".order('sort_order', { ascending: true })") && mod.includes('.limit(1)'));
   check('no photo_count / multi-photo fields', !/photo_count|photos:/.test(mod));

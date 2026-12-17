@@ -87,6 +87,10 @@ export interface InventoryItem {
   notes: string | null;
   year: number | null;
   color: string | null;
+  /** Kilograms (canonical unit). Optional: absent before migration 20261216000000. */
+  weight_kg?: number | null;
+  /** Factual specs / what is included. Optional: absent before migration 20261216000000. */
+  description?: string | null;
   created_at: string;
   updated_at: string;
 }

@@ -72,7 +72,9 @@ export async function assembleItemContext(
   const item = itemRow as unknown as InventoryItemWithValue;
 
   // ── 2. Everything else: independent, run in parallel. ──────────────────
-  const [brandRes, categoryRes, tagsRes, outValueRes, acquiredRes, expensesRes, history] = await Promise.all([
+  // inventory_items_with_value has a fixed column list (no weight / description):
+  // those come from the base row (select('*') — absent before 20261216000000 = null).
+  const [brandRes, categoryRes, tagsRes, outValueRes, acquiredRes, expensesRes, history, baseRowRes] = await Promise.all([
     client.from('brands').select('name').eq('id', item.brand_id).maybeSingle(),
     item.item_subtype_id != null
       ? client.from('item_subtypes').select('item_categories(name)').eq('id', item.item_subtype_id).maybeSingle()
@@ -82,6 +84,7 @@ export async function assembleItemContext(
     client.from('deal_items').select('deals(deal_date)').eq('item_id', itemId).eq('direction', 'in'),
     client.from('inventory_expenses').select('amount').eq('item_id', itemId),
     loadItemContextHistory(client, itemId),
+    client.from('inventory_items').select('*').eq('id', itemId).maybeSingle(),
   ]);
 
   if (brandRes.error) throw new ItemContextServiceError(`brand lookup: ${brandRes.error.message}`);
@@ -90,6 +93,8 @@ export async function assembleItemContext(
   if (outValueRes.error) throw new ItemContextServiceError(`deal_items (value out) lookup: ${outValueRes.error.message}`);
   if (acquiredRes.error) throw new ItemContextServiceError(`deal_items (acquired date) lookup: ${acquiredRes.error.message}`);
   if (expensesRes.error) throw new ItemContextServiceError(`expenses lookup: ${expensesRes.error.message}`);
+  if (baseRowRes.error) throw new ItemContextServiceError(`item details lookup: ${baseRowRes.error.message}`);
+  const baseRow = (baseRowRes.data ?? {}) as { weight_kg?: number | null; description?: string | null };
 
   const brandName = (brandRes.data as { name: string } | null)?.name ?? null;
   // PostgREST may embed a to-one relation as a single object or (when supabase-js
@@ -143,6 +148,8 @@ export async function assembleItemContext(
     notes: item.notes,
     year: item.year,
     color: item.color,
+    weight_kg: baseRow.weight_kg ?? null,
+    description: baseRow.description ?? null,
     created_at: item.created_at,
     updated_at: item.updated_at,
   };

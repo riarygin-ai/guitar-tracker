@@ -14,11 +14,26 @@
 //     status 'new' — brand + model required, every other fact optional and
 //     left empty when unknown (no placeholders). A fact GT cannot store as
 //     given (an unknown type / purpose / condition / tag) is kept verbatim
-//     in the item notes and reported as a warning, never guessed;
+//     in the item notes and reported as a warning, never guessed. Field
+//     rules (incl. weight, description) are the shared ones in
+//     src/lib/inventory/itemFields.ts ('capture' policy);
+//   - incoming items never take a Historical Insert: the planned operation
+//     itself is their acquisition when it is finalized, so a historical
+//     acquisition would be a second one (REJECTED, explained);
+//   - outgoing_new_items: items the user GIVES that are not in GT yet are
+//     existing (pre-app) inventory — created as owned Historical Inserts
+//     (the inventory form's rules, 'strict' policy) and then planned as
+//     outgoing like outgoing_item_ids. This mirrors the GT forms, where the
+//     outgoing side's embedded item form carries the Historical import box;
 //   - cash terms are planning data on the draft only; Value In / Value Out
 //     are allocated by the user in the finalization form.
 // The winning lead is optional: lead_id, or the one eligible lead on the
 // outgoing items whose contact name matches exactly — never mutated here.
+//
+// Database: create_operation_draft_v2 (20261216000000). While that migration
+// is not applied, a request without v2-only facts (weight,
+// outgoing_new_items) falls back to the unchanged v1 RPC in its legacy shape
+// (description merged into notes); one with them is REJECTED MIGRATION_PENDING.
 //
 // Idempotent per mutation_id (the database replays the saved result) and
 // retried on transient failures with the SAME request (writeRetry).
@@ -28,26 +43,32 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { executeIdempotentMutation, type IdempotentMutationOptions } from '../writeRetry';
 import { normalizeContactName } from '../leads/contactName';
 import { leadItemName } from '../leads/leadFormat';
+import {
+  ITEM_CONDITIONS, ci, clean, findPossibleDuplicates, isMigrationPending, loadItemLookups, prepareHistorical, prepareItemFields,
+  resolveItemType, type HistoricalInsertInput, type ItemFieldsInput, type ItemLookups, type ItemRequest, type DuplicateCandidate,
+} from '../inventory/itemFields';
+
+export { resolveItemType };
 
 export const DRAFT_OPERATION_TYPES = ['BUY', 'SELL', 'TRADE'] as const;
 export type DraftOperationType = (typeof DRAFT_OPERATION_TYPES)[number];
-export const DRAFT_ITEM_CONDITIONS = ['Mint', 'Excellent', 'Very Good', 'Good', 'Fair'] as const;
+export const DRAFT_ITEM_CONDITIONS = ITEM_CONDITIONS;
 export const DRAFT_MAX_ITEMS = 20;
 
-export interface DraftIncomingItemInput {
+export interface DraftIncomingItemInput extends ItemFieldsInput {
   brand: string;
   model: string;
-  year?: number | null;
-  color?: string | null;
-  category?: string | null;
-  type?: string | null;
-  condition?: string | null;
-  purpose?: string | null;
-  serial_number?: string | null;
-  description?: string | null;
-  estimated_sold_value?: number | null;
-  notes?: string | null;
-  tags?: string[] | null;
+  /** Not allowed on incoming items (see module header) — present only to explain the rejection. */
+  historical_insert?: HistoricalInsertInput | null;
+}
+
+/** An item the user gives that is not in GT yet: existing inventory, recorded as a Historical Insert. */
+export interface DraftOutgoingNewItemInput extends ItemFieldsInput {
+  brand: string;
+  model: string;
+  historical_insert: HistoricalInsertInput;
+  /** The user confirmed it is not one of the possible duplicates returned earlier. */
+  confirm_not_duplicate?: boolean | null;
 }
 
 export interface CreateOperationDraftInput {
@@ -59,6 +80,7 @@ export interface CreateOperationDraftInput {
   contact_name?: string | null;
   lead_id?: number | null;
   outgoing_item_ids?: number[] | null;
+  outgoing_new_items?: DraftOutgoingNewItemInput[] | null;
   incoming_items?: DraftIncomingItemInput[] | null;
   cash_paid?: number | null;
   cash_received?: number | null;
@@ -71,6 +93,8 @@ export interface DraftContext {
   /** Origin used to build the GT link in the result (e.g. https://guitar-tracker-dusky.vercel.app). */
   appOrigin?: string | null;
   retry?: IdempotentMutationOptions;
+  /** Test seam for "today" (year / acquisition-date rules). */
+  now?: Date;
 }
 
 export type LeadResolution =
@@ -87,8 +111,17 @@ export interface DraftItemSummary {
   missing?: string[];
 }
 
+export interface DraftHistoricalInsert {
+  item_id: number;
+  deal_id: number;
+  deal_type: string;
+  acquisition_date: string;
+  value_in: number;
+  cash_posted: false;
+}
+
 export interface CreateOperationDraftResult {
-  result: 'CREATED' | 'REJECTED';
+  result: 'CREATED' | 'REVIEW_REQUIRED' | 'REJECTED';
   /** true = this mutation_id had already created the draft (nothing new written). */
   replayed: boolean;
   draft_id?: number;
@@ -100,6 +133,12 @@ export interface CreateOperationDraftResult {
   lead_resolution?: LeadResolution;
   outgoing?: DraftItemSummary[];
   incoming?: DraftItemSummary[];
+  /** outgoing_new_items created as owned Historical Inserts (existing inventory; kept if the draft is discarded). */
+  historical_inserts?: DraftHistoricalInsert[];
+  /** REVIEW_REQUIRED: what needs the user's decision (nothing was written). */
+  missing?: string[];
+  possible_duplicates?: DuplicateCandidate[];
+  brand_candidates?: { id: number; name: string }[];
   url?: string | null;
   /** e.g. "🟢 Draft Trade created" — show it, then `lines`. */
   headline: string;
@@ -132,9 +171,6 @@ function canonical(v: unknown): unknown {
   return v;
 }
 const sha256 = (v: unknown) => createHash('sha256').update(JSON.stringify(canonical(v))).digest('hex');
-const ci = (s: string | null | undefined) => (s ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
-const clean = (s: string | null | undefined) => { const t = (s ?? '').trim(); return t ? t : null; };
-const singular = (s: string) => s.replace(/s$/, '');
 
 /** Planned date: YYYY-MM-DD kept as given (no timezone shift); an ISO date-time → its Toronto calendar date. */
 export function draftDate(value: string | null | undefined): string | null | 'INVALID' {
@@ -157,113 +193,25 @@ function rejected(reason: string, message: string, warnings: string[] = []): Cre
   return { result: 'REJECTED', replayed: false, outgoing_item_ids: [], incoming_item_ids: [], headline: '🔴 Draft: REJECTED', lines: [message], warnings, reason, message };
 }
 
-interface Lookups {
-  channels: { id: number; name: string }[];
-  brands: { id: number; name: string }[];
-  categories: { id: number; name: string }[];
-  subtypes: { id: number; name: string; category_id: number }[];
-  purposes: { id: number; name: string }[];
-  tags: { id: number; name: string }[];
+function reviewRequired(reason: string, message: string, extra: Partial<CreateOperationDraftResult> = {}, warnings: string[] = []): CreateOperationDraftResult {
+  return { result: 'REVIEW_REQUIRED', replayed: false, outgoing_item_ids: [], incoming_item_ids: [], headline: '🟡 Draft: REVIEW REQUIRED — nothing saved', lines: [message], warnings, reason, message, ...extra };
 }
 
-async function loadLookups(client: SupabaseClient, brandNames: string[]): Promise<Lookups> {
-  const [ch, br, cat, st, pu, tg] = await Promise.all([
-    client.from('deal_channels').select('id, name').eq('is_active', true),
-    brandNames.length ? client.from('brands').select('id, name') : Promise.resolve({ data: [], error: null }),
-    client.from('item_categories').select('id, name').eq('is_active', true),
-    client.from('item_subtypes').select('id, name, category_id').eq('is_active', true),
-    client.from('item_purposes').select('id, name').eq('is_active', true),
-    client.from('inventory_tags').select('id, name').eq('is_active', true),
-  ]);
-  const err = ch.error ?? br.error ?? cat.error ?? st.error ?? pu.error ?? tg.error;
-  if (err) throw new Error(`lookups: ${err.message}`);
-  return {
-    channels: (ch.data ?? []) as Lookups['channels'], brands: (br.data ?? []) as Lookups['brands'],
-    categories: (cat.data ?? []) as Lookups['categories'], subtypes: (st.data ?? []) as Lookups['subtypes'],
-    purposes: (pu.data ?? []) as Lookups['purposes'], tags: (tg.data ?? []) as Lookups['tags'],
-  };
+async function loadChannels(client: SupabaseClient): Promise<{ id: number; name: string }[]> {
+  const { data, error } = await client.from('deal_channels').select('id, name').eq('is_active', true);
+  if (error) throw new Error(`deal_channels: ${error.message}`);
+  return (data ?? []) as { id: number; name: string }[];
 }
 
-/**
- * Category / type → item_subtype_id. Exact (case-insensitive) type name; or,
- * within the given category, the ONE type whose name appears as a word of
- * the text ("Distortion pedal" in Pedals → Pedal). Otherwise unresolved.
- */
-export function resolveItemType(l: Pick<Lookups, 'categories' | 'subtypes'>, category: string | null, type: string | null):
-  { subtype_id: number | null; note: string | null; warning: string | null } {
-  if (!category && !type) return { subtype_id: null, note: null, warning: null };
-  const cat = category ? l.categories.find((c) => ci(c.name) === ci(category) || singular(ci(c.name)) === singular(ci(category))) ?? null : null;
-  const pool = cat ? l.subtypes.filter((s) => s.category_id === cat.id) : l.subtypes;
-  const shown = `${category ?? ''}${category && type ? ' / ' : ''}${type ?? ''}`;
-  if (type) {
-    const exact = pool.filter((s) => ci(s.name) === ci(type));
-    if (exact.length === 1) return { subtype_id: exact[0].id, note: null, warning: null };
-    if (cat) {
-      const words = new Set(ci(type).split(/[^a-z0-9]+/).filter(Boolean).map(singular));
-      const partial = pool.filter((s) => s.name.toLowerCase() !== 'other' && words.has(singular(ci(s.name))));
-      if (partial.length === 1) return { subtype_id: partial[0].id, note: `Type: ${type}`, warning: null };
-    }
-  }
-  const options = (cat ? pool : l.subtypes).map((s) => s.name).join(', ');
-  return {
-    subtype_id: null,
-    note: `Category / type (as captured): ${shown}`,
-    warning: `Item type "${shown}" is not a Guitar Tracker type — left empty (set it in GT${options ? `; types: ${options}` : ''}).`,
-  };
+/** v1 RPC item shape (before 20261216000000): no weight / description columns — description joins the notes, as v1 always did. */
+function legacyIncoming(r: ItemRequest): Record<string, unknown> {
+  const { weight_kg: _w, description, notes, ...rest } = r;
+  return { ...rest, notes: [description, notes].filter(Boolean).join('\n\n') || null };
 }
 
-interface PreparedItem {
-  request: Record<string, unknown>;
-  warnings: string[];
-}
-
-function prepareIncoming(l: Lookups, it: DraftIncomingItemInput, idx: number): PreparedItem | { error: string } {
-  const n = idx + 1;
-  const brand = clean(it.brand);
-  const model = clean(it.model);
-  if (!brand) return { error: `Incoming item ${n} needs a brand.` };
-  if (!model) return { error: `Incoming item ${n} needs a model.` };
-  if (it.year != null && (!Number.isInteger(it.year) || it.year < 1900 || it.year > 2100)) return { error: `Incoming item ${n}: year must be a whole number between 1900 and 2100 (omit it when unknown).` };
-  if (it.estimated_sold_value != null && !(Number.isFinite(it.estimated_sold_value) && it.estimated_sold_value > 0)) return { error: `Incoming item ${n}: estimated_sold_value must be greater than 0 (omit it when unknown).` };
-  const warnings: string[] = [];
-  const captured: string[] = [];
-  const label = `${brand} ${model}`;
-
-  const existingBrand = l.brands.find((b) => ci(b.name) === ci(brand)) ?? null;
-  const t = resolveItemType(l, clean(it.category), clean(it.type));
-  if (t.note) captured.push(t.note);
-  if (t.warning) warnings.push(`${label}: ${t.warning}`);
-
-  let condition: string | null = null;
-  if (clean(it.condition)) {
-    condition = DRAFT_ITEM_CONDITIONS.find((c) => ci(c) === ci(it.condition)) ?? null;
-    if (!condition) { captured.push(`Condition (as captured): ${clean(it.condition)}`); warnings.push(`${label}: condition "${clean(it.condition)}" is not one of ${DRAFT_ITEM_CONDITIONS.join(', ')} — left empty.`); }
-  }
-  let purposeId: number | null = null;
-  if (clean(it.purpose)) {
-    purposeId = l.purposes.find((p) => ci(p.name) === ci(it.purpose))?.id ?? null;
-    if (purposeId == null) { captured.push(`Purpose (as captured): ${clean(it.purpose)}`); warnings.push(`${label}: purpose "${clean(it.purpose)}" is not one of ${l.purposes.map((p) => p.name).join(', ')} — left empty.`); }
-  }
-  const tagIds: number[] = [];
-  for (const tag of it.tags ?? []) {
-    const hit = l.tags.find((x) => ci(x.name) === ci(tag));
-    if (hit) { if (!tagIds.includes(hit.id)) tagIds.push(hit.id); }
-    else if (clean(tag)) warnings.push(`${label}: tag "${clean(tag)}" does not exist in GT — not added (tags are managed in GT).`);
-  }
-
-  const notes = [clean(it.description), clean(it.notes), captured.length ? captured.join('\n') : null].filter(Boolean).join('\n\n') || null;
-  if (notes && notes.length > 4000) return { error: `Incoming item ${n}: description + notes are too long (max 4000 characters).` };
-
-  return {
-    request: {
-      ...(existingBrand ? { brand_id: existingBrand.id } : { brand_name: brand }),
-      model, year: it.year ?? null, color: clean(it.color), serial_number: clean(it.serial_number),
-      item_subtype_id: t.subtype_id, condition, purpose_id: purposeId,
-      estimated_sold_value: it.estimated_sold_value ?? null, notes, tag_ids: tagIds,
-    },
-    warnings,
-  };
-}
+const HISTORICAL_ON_INCOMING =
+  'Incoming items cannot be Historical Inserts: the planned operation itself is their acquisition when the draft is finalized, so a historical acquisition would record it twice. ' +
+  'An item the user ALREADY OWNS and GIVES in this deal goes in outgoing_new_items (with historical_insert); an item the user owns that is not part of a deal is created with create_inventory_item.';
 
 /** The one eligible lead on the outgoing items with exactly this contact name (and channel, when given). */
 async function matchLead(client: SupabaseClient, outgoing: number[], contactName: string | null, channelName: string | null): Promise<LeadResolution> {
@@ -299,19 +247,68 @@ export async function summarizeDraftItems(client: SupabaseClient, ids: number[])
   return out;
 }
 
+/**
+ * outgoing_new_items → v2 RPC entries. The inventory form's strict rules
+ * (a real, owned item is created at once): required fields, an explicit
+ * Historical Insert (acquisition date + Value In), no near-duplicate brand,
+ * and no possible duplicate of an item already in GT (that one must be given
+ * by id in outgoing_item_ids instead). Anything open → REVIEW_REQUIRED,
+ * nothing written. Skipped for a retry of an already-created draft.
+ */
+async function prepareOutgoingNew(
+  client: SupabaseClient, lookups: ItemLookups, items: DraftOutgoingNewItemInput[], mutationId: string, now?: Date,
+): Promise<{ items: { item: ItemRequest; historical: unknown }[]; warnings: string[] } | CreateOperationDraftResult> {
+  if (items.length === 0) return { items: [], warnings: [] };
+  const { data: existing } = await client.from('operation_drafts').select('id').eq('mutation_id', mutationId).maybeSingle();
+  const out: { item: ItemRequest; historical: unknown }[] = [];
+  const warnings: string[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const label = `Outgoing new item ${i + 1}`;
+    const it = items[i];
+    const p = prepareItemFields(lookups, it, { mode: 'strict', label, now });
+    if (!p.ok) {
+      if (p.reason === 'BRAND_REVIEW') return reviewRequired('BRAND_REVIEW', p.message, { brand_candidates: p.candidates });
+      return rejected(p.reason, p.message);
+    }
+    const h = prepareHistorical(it.historical_insert, label, now);
+    if (!h.ok && h.reason === 'VALIDATION_ERROR') return rejected('VALIDATION_ERROR', h.message);
+    const missing = [...p.missing, ...(!h.ok && h.reason === 'MISSING' ? h.missing : [])];
+    if (missing.length) {
+      return reviewRequired('MISSING_REQUIRED_FIELDS',
+        `${label} (${clean(it.brand)} ${clean(it.model)}) is recorded now as existing inventory, so Guitar Tracker needs ${missing.join(', ')} (the inventory form's Historical import fields). Ask the user — never guess — then re-send the same request with the same mutation_id.`,
+        { missing: missing.map((m) => `outgoing_new_items[${i}].${m}`) });
+    }
+    if (!existing && !it.confirm_not_duplicate) {
+      const dups = await findPossibleDuplicates(client, lookups, p.request);
+      if (dups.length) {
+        return reviewRequired('POSSIBLE_DUPLICATE',
+          `${label} may already be in Guitar Tracker: ${dups.map((d) => `${d.label} (${d.status})`).join('; ')}. Give an owned item by id in outgoing_item_ids instead, or — only if the user confirms it is a different physical item — re-send with confirm_not_duplicate: true on that item.`,
+          { possible_duplicates: dups });
+      }
+    }
+    out.push({ item: p.request, historical: h.ok ? h.request : null });
+    warnings.push(...p.warnings);
+  }
+  return { items: out, warnings };
+}
+
 export async function createOperationDraft(client: SupabaseClient, input: CreateOperationDraftInput, ctx: DraftContext = {}): Promise<CreateOperationDraftResult> {
   // ── Shape ──────────────────────────────────────────────────────────────
   if (typeof input.mutation_id !== 'string' || !UUID_RE.test(input.mutation_id)) return rejected('VALIDATION_ERROR', 'mutation_id must be a UUID (one per logical draft; reuse it on retries).');
   if (!DRAFT_OPERATION_TYPES.includes(input.operation_type)) return rejected('VALIDATION_ERROR', 'operation_type must be BUY, SELL or TRADE.');
   const type = input.operation_type;
   const outgoing = (input.outgoing_item_ids ?? []).map(Number);
+  const outgoingNewIn = input.outgoing_new_items ?? [];
   const incomingIn = input.incoming_items ?? [];
+  const outCount = outgoing.length + outgoingNewIn.length;
   if (outgoing.some((n) => !Number.isInteger(n) || n <= 0)) return rejected('VALIDATION_ERROR', 'outgoing_item_ids must be positive item ids.');
   if (new Set(outgoing).size !== outgoing.length) return rejected('VALIDATION_ERROR', 'An outgoing item is listed twice.');
-  if (outgoing.length > DRAFT_MAX_ITEMS || incomingIn.length > DRAFT_MAX_ITEMS) return rejected('VALIDATION_ERROR', `At most ${DRAFT_MAX_ITEMS} outgoing and ${DRAFT_MAX_ITEMS} incoming items.`);
-  if (type === 'BUY' && (outgoing.length > 0 || incomingIn.length === 0)) return rejected('VALIDATION_ERROR', 'A Buy draft needs at least one incoming item and no outgoing items.');
-  if (type === 'SELL' && (incomingIn.length > 0 || outgoing.length === 0)) return rejected('VALIDATION_ERROR', 'A Sell draft needs at least one outgoing item (by id) and no incoming items.');
-  if (type === 'TRADE' && outgoing.length + incomingIn.length === 0) return rejected('VALIDATION_ERROR', 'A Trade draft needs at least one item.');
+  if (outCount > DRAFT_MAX_ITEMS || incomingIn.length > DRAFT_MAX_ITEMS) return rejected('VALIDATION_ERROR', `At most ${DRAFT_MAX_ITEMS} outgoing and ${DRAFT_MAX_ITEMS} incoming items.`);
+  if (type === 'BUY' && (outCount > 0 || incomingIn.length === 0)) return rejected('VALIDATION_ERROR', 'A Buy draft needs at least one incoming item and no outgoing items.');
+  if (type === 'SELL' && (incomingIn.length > 0 || outCount === 0)) return rejected('VALIDATION_ERROR', 'A Sell draft needs at least one outgoing item and no incoming items.');
+  if (type === 'TRADE' && outCount + incomingIn.length === 0) return rejected('VALIDATION_ERROR', 'A Trade draft needs at least one item.');
+  const histIdx = incomingIn.findIndex((it) => it?.historical_insert != null);
+  if (histIdx >= 0) return rejected('HISTORICAL_NOT_ALLOWED_ON_INCOMING', `Incoming item ${histIdx + 1}: ${HISTORICAL_ON_INCOMING}`);
   const cashPaid = input.cash_paid ?? 0;
   const cashReceived = input.cash_received ?? 0;
   for (const [k, v] of [['cash_paid', cashPaid], ['cash_received', cashReceived]] as const) {
@@ -328,21 +325,27 @@ export async function createOperationDraft(client: SupabaseClient, input: Create
   if (input.lead_id != null && (!Number.isInteger(input.lead_id) || input.lead_id <= 0)) return rejected('VALIDATION_ERROR', 'lead_id must be a positive id.');
 
   // ── Names → ids ────────────────────────────────────────────────────────
-  const lookups = await loadLookups(client, incomingIn.map((i) => i.brand));
+  const [channels, lookups] = await Promise.all([loadChannels(client), loadItemLookups(client)]);
   let channel: { id: number; name: string } | null = null;
   if (clean(input.channel)) {
     const want = CHANNEL_ALIASES[ci(input.channel)] ?? ci(input.channel);
-    channel = lookups.channels.find((c) => ci(c.name) === want) ?? null;
-    if (!channel) return rejected('INVALID_CHANNEL', `Channel "${clean(input.channel)}" is not a Guitar Tracker channel. Use one of: ${lookups.channels.map((c) => c.name).join(', ')}.`);
+    channel = channels.find((c) => ci(c.name) === want) ?? null;
+    if (!channel) return rejected('INVALID_CHANNEL', `Channel "${clean(input.channel)}" is not a Guitar Tracker channel. Use one of: ${channels.map((c) => c.name).join(', ')}.`);
   }
   const warnings: string[] = [];
-  const incoming: Record<string, unknown>[] = [];
+  const incoming: ItemRequest[] = [];
   for (let i = 0; i < incomingIn.length; i++) {
-    const p = prepareIncoming(lookups, incomingIn[i], i);
-    if ('error' in p) return rejected('VALIDATION_ERROR', p.error);
+    const p = prepareItemFields(lookups, incomingIn[i], { mode: 'capture', label: `Incoming item ${i + 1}`, now: ctx.now });
+    if (!p.ok) {
+      if (p.reason === 'BRAND_REVIEW') return reviewRequired('BRAND_REVIEW', p.message, { brand_candidates: p.candidates });
+      return rejected(p.reason, p.message);
+    }
     incoming.push(p.request);
     warnings.push(...p.warnings);
   }
+  const outgoingNew = await prepareOutgoingNew(client, lookups, outgoingNewIn, input.mutation_id, ctx.now);
+  if ('result' in outgoingNew) return outgoingNew;
+  warnings.push(...outgoingNew.warnings);
 
   // ── Lead (optional; never mutated while draft) ─────────────────────────
   const leadResolution: LeadResolution = input.lead_id != null
@@ -359,18 +362,32 @@ export async function createOperationDraft(client: SupabaseClient, input: Create
   }
 
   // The hash covers the caller's request (not resolved ids), so a retry replays even if lookups changed meanwhile.
+  // outgoing_new_items joins the hash only when present, so hashes of drafts created before it existed are unchanged.
   const requestHash = sha256({
     operation_type: type, occurred_on: date, channel: channel?.name ?? null, contact_name: contactName, lead_id: input.lead_id ?? null,
     outgoing_item_ids: outgoing, incoming_items: incomingIn, cash_paid: cashPaid, cash_received: cashReceived, notes,
+    ...(outgoingNewIn.length ? { outgoing_new_items: outgoingNewIn } : {}),
   });
-  const p_request = {
+  const base = {
     mutation_id: input.mutation_id, request_hash: requestHash, source: ctx.source ?? 'MCP', client_label: ctx.clientLabel ?? null,
     operation_type: type, proposed_date: date, deal_channel_id: channel?.id ?? null, contact_name: contactName, lead_id: leadId,
-    cash_paid: cashPaid, cash_received: cashReceived, notes, outgoing_item_ids: outgoing, incoming_items: incoming,
+    cash_paid: cashPaid, cash_received: cashReceived, notes, outgoing_item_ids: outgoing,
   };
+  const v2Request = { ...base, incoming_items: incoming, outgoing_new_items: outgoingNew.items };
 
-  const { response: { data, error }, attempts, exhausted } = await executeIdempotentMutation(
-    'create_operation_draft', () => client.rpc('create_operation_draft', { p_request }), ctx.retry);
+  let { response: { data, error }, attempts, exhausted } = await executeIdempotentMutation(
+    'create_operation_draft_v2', () => client.rpc('create_operation_draft_v2', { p_request: v2Request }), ctx.retry);
+  if (error && isMigrationPending(error)) {
+    // Database without 20261216000000: the unchanged v1 RPC, when nothing v2-only was asked for.
+    const v2Only = [
+      ...(outgoingNewIn.length ? ['outgoing_new_items'] : []),
+      ...(incoming.some((r) => r.weight_kg != null) ? ['weight'] : []),
+    ];
+    if (v2Only.length) return rejected('MIGRATION_PENDING', `${v2Only.join(' and ')} need database migration 20261216000000_inventory_item_writes.sql, which is not applied yet. Nothing was saved. Re-send without ${v2Only.join(' / ')} (add them later in GT), or ask the user to apply the migration.`, warnings);
+    const v1Request = { ...base, incoming_items: incoming.map(legacyIncoming) };
+    ({ response: { data, error }, attempts, exhausted } = await executeIdempotentMutation(
+      'create_operation_draft', () => client.rpc('create_operation_draft', { p_request: v1Request }), ctx.retry));
+  }
   if (error) {
     const code = DB_CODES.find((c) => error.message.startsWith(c) || error.message.includes(`${c}:`)) ?? 'WRITE_FAILED';
     const detail = error.message.replace(/^[A-Z_]+:\s*/, '');
@@ -379,7 +396,14 @@ export async function createOperationDraft(client: SupabaseClient, input: Create
       : code === 'MUTATION_ID_REUSED' ? `${detail}. Use a new mutation_id for a new draft.` : detail;
     return rejected(code, message, warnings);
   }
-  const r = data as { status: 'OK' | 'REPLAY'; draft_id: number; outgoing_item_ids: number[]; incoming_item_ids: number[]; lead_id: number | null };
+  const r = data as {
+    status: 'OK' | 'REPLAY'; draft_id: number; outgoing_item_ids: number[]; incoming_item_ids: number[]; lead_id: number | null;
+    created_outgoing_item_ids?: number[]; historical_inserts?: { item_id: number; deal_id: number; deal_type: string; acquisition_date: string; value_in: number }[];
+  };
+  const historicalInserts: DraftHistoricalInsert[] = (r.historical_inserts ?? []).map((h) => ({
+    item_id: Number(h.item_id), deal_id: Number(h.deal_id), deal_type: h.deal_type, acquisition_date: h.acquisition_date, value_in: Number(h.value_in), cash_posted: false,
+  }));
+  const createdOut = new Set((r.created_outgoing_item_ids ?? []).map(Number));
   // REPLAY on a later attempt = this call's own earlier attempt committed (response lost): it is this call's write.
   const replayed = r.status === 'REPLAY' && attempts === 1;
 
@@ -389,20 +413,21 @@ export async function createOperationDraft(client: SupabaseClient, input: Create
   const url = ctx.appOrigin ? `${ctx.appOrigin.replace(/\/$/, '')}/operations/drafts/${r.draft_id}` : null;
 
   const lines: string[] = [`Draft #${r.draft_id}`];
-  if (out.length) lines.push('OUT', ...out.map((s) => `#${s.item_id} ${s.label}`));
+  if (out.length) lines.push('OUT', ...out.map((s) => `#${s.item_id} ${s.label}${createdOut.has(s.item_id) ? ' (recorded now as existing inventory — Historical Insert)' : ''}`));
   if (inc.length) lines.push('IN', ...inc.map((s) => `#${s.item_id} ${s.label} (new)`));
   if (cashReceived > 0) lines.push(`Cash received: ${formatCad(cashReceived)}`);
   if (cashPaid > 0) lines.push(`Cash paid: ${formatCad(cashPaid)}`);
   if (date) lines.push(`Proposed date: ${date}`);
   if (channel || contactName) lines.push([channel?.name, contactName].filter(Boolean).join(' · '));
   if (r.lead_id) lines.push(`Lead: #${r.lead_id} (completed only when the operation is finalized)`);
+  for (const h of historicalInserts) lines.push(`Historical Insert #${h.item_id}: ${h.deal_type} · acquired ${h.acquisition_date} · Value In ${formatCad(h.value_in)} · no cash posted`);
   lines.push('Status: DRAFT — not completed. Finish (photos, specs, values, economics) and finalize in Guitar Tracker.');
   if (url) lines.push(url);
 
   return {
     result: 'CREATED', replayed, draft_id: r.draft_id, operation_type: type, status: 'DRAFT',
     outgoing_item_ids: r.outgoing_item_ids, incoming_item_ids: r.incoming_item_ids, lead_id: r.lead_id, lead_resolution: leadResolution,
-    outgoing: out, incoming: inc, url,
+    outgoing: out, incoming: inc, historical_inserts: historicalInserts, url,
     headline: replayed ? `⚪ Draft ${TYPE_LABEL[type]} already created (same mutation_id)` : `🟢 Draft ${TYPE_LABEL[type]} created`,
     lines, warnings,
   };

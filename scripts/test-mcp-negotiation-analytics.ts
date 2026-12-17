@@ -229,7 +229,7 @@ async function main() {
     const list = await mcp(tokN, 'tools/list', {});
     const tools: Any[] = list.tools ?? [];
     const tool = tools.find((t) => t.name === 'get_negotiation_analytics');
-    check('tools/list has 16 tools including get_negotiation_analytics', tools.length === 16 && !!tool, tools.map((t) => t.name));
+    check('tools/list has 18 tools including get_negotiation_analytics', tools.length === 18 && !!tool, tools.map((t) => t.name));
     check('phase-1 analytics tools still listed', ['get_inventory_analysis', 'get_performance_patterns', 'get_listing_demand'].every((n) => tools.some((t) => t.name === n)));
     const props = tool?.inputSchema?.properties ?? {};
     check('schema: from_date, to_date, channel, offer_type (CASH/TRADE/MIXED) — nothing else', JSON.stringify(Object.keys(props).sort()) === JSON.stringify(['channel', 'from_date', 'offer_type', 'to_date']) && JSON.stringify(props.offer_type?.items?.enum) === JSON.stringify(['CASH', 'TRADE', 'MIXED']), props);

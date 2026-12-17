@@ -56,25 +56,45 @@ function main() {
     contactName: strip(read('src', 'lib', 'leads', 'contactName.ts')),
   };
 
-  console.log('\n[A — exactly the sixteen intended tools: twelve read-only + two lead write tools + manage_listing + create_operation_draft]');
+  console.log('\n[A — exactly the eighteen intended tools: twelve read-only + two lead write tools + manage_listing + create_operation_draft + create/update_inventory_item]');
   {
     const toolNames = Array.from(route.matchAll(/registerTool\(\s*'([a-zA-Z0-9_]+)'/g)).map((m) => m[1]);
-    check('exactly sixteen tools registered (2026-12-10: + get_performance_patterns, get_listing_demand, get_negotiation_analytics)', toolNames.length === 16, toolNames);
+    check('exactly eighteen tools registered (2026-12-16: + create_inventory_item, update_inventory_item)', toolNames.length === 18, toolNames);
     check(
-      'the sixteen tools are the twelve read-only tools plus record_lead_interaction, void_lead_event, manage_listing and create_operation_draft (no extra, no renamed)',
+      'the eighteen tools are the twelve read-only tools plus record_lead_interaction, void_lead_event, manage_listing, create_operation_draft, create_inventory_item and update_inventory_item (no extra, no renamed)',
       JSON.stringify([...toolNames].sort()) === JSON.stringify([
-        'create_operation_draft', 'find_contact_history', 'get_deal_chain', 'get_inventory_analysis', 'get_item_context',
+        'create_inventory_item', 'create_operation_draft', 'find_contact_history', 'get_deal_chain', 'get_inventory_analysis', 'get_item_context',
         'get_lead_activity', 'get_leads', 'get_listing_demand', 'get_negotiation_analytics', 'get_operation_context', 'get_operations_analysis', 'get_performance_patterns',
-        'manage_listing', 'record_lead_interaction', 'search_inventory', 'void_lead_event',
+        'manage_listing', 'record_lead_interaction', 'search_inventory', 'update_inventory_item', 'void_lead_event',
       ]),
       toolNames,
     );
     const block = (name: string) => { const i = route.indexOf(`registerTool(\n    '${name}'`); const j = route.indexOf('registerTool(', i + 10); return route.slice(i, j < 0 ? undefined : j); };
-    const readOnly = toolNames.filter((n) => !['record_lead_interaction', 'void_lead_event', 'manage_listing', 'create_operation_draft'].includes(n));
+    const readOnly = toolNames.filter((n) => !['record_lead_interaction', 'void_lead_event', 'manage_listing', 'create_operation_draft', 'create_inventory_item', 'update_inventory_item'].includes(n));
     check('the twelve read tools are annotated readOnlyHint: true + destructiveHint: false', readOnly.every((n) => /readOnlyHint:\s*true/.test(block(n)) && /destructiveHint:\s*false/.test(block(n))), readOnly.filter((n) => !/readOnlyHint:\s*true/.test(block(n))));
     check('record_lead_interaction: readOnlyHint false, destructiveHint false (append-only), idempotentHint true', /readOnlyHint:\s*false,\s*destructiveHint:\s*false,\s*idempotentHint:\s*true/.test(block('record_lead_interaction')));
     check('void_lead_event: readOnlyHint false, destructiveHint true, idempotentHint true', /readOnlyHint:\s*false,\s*destructiveHint:\s*true,\s*idempotentHint:\s*true/.test(block('void_lead_event')));
-    check('exactly four tools are not read-only', (route.match(/readOnlyHint:\s*false/g) ?? []).length === 4);
+    check('exactly six tools are not read-only', (route.match(/readOnlyHint:\s*false/g) ?? []).length === 6);
+    for (const w of ['create_inventory_item', 'update_inventory_item']) {
+      const b = block(w);
+      check(`${w}: readOnlyHint false, destructiveHint false, idempotentHint true`, /readOnlyHint:\s*false,\s*destructiveHint:\s*false,\s*idempotentHint:\s*true/.test(b));
+      check(`${w}: requires mutation_id (uuid); no user/owner identifier in its schema`, /mutation_id:\s*z\.string\(\)\.uuid\(\)/.test(b) && !/user_id|owner_id|account_id/.test(b.slice(b.indexOf('inputSchema'))));
+      check(`${w}: schema exposes no protected lifecycle/financial field (status, sold_date, value_in at top level, cost, listing)`, !/\n\s{8}(status|sold_date|value_in|cost_basis|asking_price|listing_status|realized_profit):\s*z\./.test(b));
+      check(`${w}: weight and serial_number are inputs; description says never invent`, /weight:\s*weightSchema/.test(b) && /serial_number:\s*z\./.test(b) && /ITEM_SOURCES_GUIDANCE/.test(b));
+    }
+    check('update_inventory_item: tags_add / tags_remove, append|replace text, confirm_overwrite', /tags_add:\s*z\.array/.test(block('update_inventory_item')) && /tags_remove:\s*z\.array/.test(block('update_inventory_item')) && /mode:\s*z\.enum\(TEXT_MODES\)/.test(block('update_inventory_item')) && /confirm_overwrite:\s*z\.array\(z\.enum\(CONFLICT_CHECKED_FIELDS\)\)/.test(block('update_inventory_item')));
+    check('create_inventory_item: optional historical_insert with acquisition_date + value_in', /historical_insert:\s*historicalInsertSchema\.optional\(\)/.test(block('create_inventory_item')) && /acquisition_date:\s*z\.string\(\)\.regex/.test(route) && /value_in:\s*z\.number\(\)\.positive\(\)/.test(route));
+    check('handlers use the shared inventory write service with the request-scoped client', /createInventoryItem\(supabase, input/.test(route) && /updateInventoryItem\(supabase, input/.test(route));
+    const invSvc = strip(read('src', 'lib', 'inventory', 'inventoryItemWriteService.ts'));
+    const fieldsSvc = strip(read('src', 'lib', 'inventory', 'itemFields.ts'));
+    const cardSvc = strip(read('src', 'lib', 'inventory', 'inventoryCard.ts'));
+    check('inventory write service: the ONLY RPCs are create_inventory_item_v1 / update_inventory_item_v1', JSON.stringify(Array.from(new Set(Array.from(invSvc.matchAll(/\.rpc\(\s*'([a-zA-Z0-9_]+)'/g)).map((m) => m[1]))).sort()) === JSON.stringify(['create_inventory_item_v1', 'update_inventory_item_v1']));
+    check('inventory services: no direct table insert/update/upsert/delete, no service_role/createClient/env, no user-id filter',
+      [invSvc, fieldsSvc, cardSvc].every((x) => !/\.(insert|upsert|delete)\s*\(/.test(x) && !/\.from\([^)]*\)[\s\S]{0,60}?\.update\s*\(/.test(x) && !/service_role|SERVICE_ROLE|createClient|process\.env/.test(x) && !/\.eq\(\s*'user_id'/.test(x)));
+    const mig = read('supabase', 'migrations', '20261216000000_inventory_item_writes.sql');
+    check('migration: item RPCs are SECURITY INVOKER (no SECURITY DEFINER) and take no user id', !/SECURITY DEFINER/.test(mig.replace(/--.*$/gm, '')) && !/\bp_user_id\b|\bp_target_user_id\b|\bp_uid\b/.test(mig));
+    check('migration: EXECUTE revoked from PUBLIC/anon and granted to authenticated', /REVOKE ALL ON FUNCTION public\.create_inventory_item_v1\(jsonb\) FROM PUBLIC, anon;/.test(mig) && /GRANT EXECUTE ON FUNCTION public\.update_inventory_item_v1\(jsonb\) TO authenticated/.test(mig));
+    check('migration: purely additive — no applied function redefined (create_operation_draft v1, create_item_with_historical_import)', !/FUNCTION public\.create_operation_draft\(/.test(mig) && !/CREATE OR REPLACE FUNCTION public\.create_item_with_historical_import/.test(mig) && /public\.create_item_with_historical_import\(/.test(mig));
     check('create_operation_draft: readOnlyHint false, destructiveHint false, idempotentHint true', /readOnlyHint:\s*false,\s*destructiveHint:\s*false,\s*idempotentHint:\s*true/.test(block('create_operation_draft')));
     const ml = block('manage_listing');
     check('manage_listing: readOnlyHint false, destructiveHint false, idempotentHint true', /readOnlyHint:\s*false,\s*destructiveHint:\s*false,\s*idempotentHint:\s*true/.test(ml));

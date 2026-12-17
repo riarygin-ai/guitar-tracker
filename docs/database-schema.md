@@ -98,6 +98,8 @@ Transaction information belongs to:
 | updated_at           | timestamptz | Last update timestamp                      |
 | year                 | int4        | Optional manufacturing year                |
 | color                | text        | Optional color/finish                      |
+| weight_kg            | numeric(7,3)| Optional weight, canonical kg (0 < x ≤ 500); UI/MCP accept lb and convert (1 lb = 0.45359237 kg) — migration 20261216000000 |
+| description          | text        | Optional item description (≤ 4000 chars), separate from notes — migration 20261216000000 |
 
 ### Relationships
 
@@ -659,3 +661,13 @@ Planned:
 * Avoid refactoring unrelated code during feature work
 * Do not spread search-view objects into table updates
 * Validate dashboard numbers against Excel before trusting reports
+
+
+## inventory_item_mutations (migration 20261216000000)
+
+Idempotency ledger for `create_inventory_item_v1` / `update_inventory_item_v1` (MCP `create_inventory_item` / `update_inventory_item`).
+One row per (user_id, mutation_id): kind CREATE/UPDATE, item_id, request_hash, source, client_label, result jsonb.
+RLS own-rows; written only inside the RPCs (guard trigger on `app.inventory_item_write`). Same mutation_id + same hash → replay;
+different hash → MUTATION_ID_REUSED. `update_inventory_item_v1` accepts only editable item fields (PROTECTED_FIELD otherwise) and
+compare-and-sets against the values the caller saw (CONCURRENT_UPDATE). `create_operation_draft_v2` = v1 + weight/description on
+incoming items + `outgoing_new_items` (historical items created via the unchanged `create_item_with_historical_import`).

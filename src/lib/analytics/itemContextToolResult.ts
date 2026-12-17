@@ -76,10 +76,11 @@ export async function buildItemContextToolResult(
   client: SupabaseClient,
   args: { item_id: number; lead_id?: number; full_history?: boolean },
   loadPhoto: typeof loadItemPhotoForMcp = loadItemPhotoForMcp,
+  opts: { appOrigin?: string | null } = {},
 ): Promise<ItemContextToolResult> {
   // RLS scopes both reads to the caller; the photo is only used when the item itself resolved.
   const [result, photo] = await Promise.all([
-    getItemContextForMcp(client, args.item_id, { lead_id: args.lead_id, full_history: args.full_history }),
+    getItemContextForMcp(client, args.item_id, { lead_id: args.lead_id, full_history: args.full_history, appOrigin: opts.appOrigin }),
     loadPhoto(client, args.item_id).catch((): ItemPhotoLoad => ({ status: 'unavailable', reason: 'photo could not be loaded' })),
   ]);
   if (result === null) return { content: [{ type: 'text', text: 'Item not found.' }], isError: true };

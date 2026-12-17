@@ -16,6 +16,7 @@ import { assembleItemContext } from './itemContextService';
 import { deriveResponsiveness } from '../leads/classification';
 import { LEAD_EVENT_COLUMNS, LEAD_SNAPSHOT_COLUMNS, type LeadEventRow, type LeadSnapshotRow } from '../leads/leadWriteService';
 import { HIGH_INTENT_PLUS_STAGES, type LeadStage } from '../leads/semantics';
+import { readInventoryCard, type InventoryCard } from '../inventory/inventoryCard';
 
 export const ACTIVE_LEAD_EVENT_LIMIT = 20;
 export const CLOSED_LEAD_EVENT_LIMIT = 5;
@@ -23,6 +24,8 @@ export const CLOSED_LEAD_EVENT_LIMIT = 5;
 export interface ItemContextMcpOptions {
   lead_id?: number;
   full_history?: boolean;
+  /** Origin for the item's GT link (item.url). */
+  appOrigin?: string | null;
 }
 
 export interface ItemContextLeadEvent {
@@ -100,6 +103,9 @@ export interface ItemContextMcpLead {
 export interface ItemContextMcpResult {
   item_id: number;
   item_status: string;
+  /** Structured inventory card — every field the item form edits (incl. weight kg/lb, description, notes, tags), as saved.
+   *  The same values create_inventory_item / update_inventory_item write and return. */
+  item: InventoryCard | null;
   item_context: string;
   leads_summary: { total: number; by_peak_stage: Record<string, number>; by_status: Record<string, number>; awaiting_us: number };
   event_policy: string;
@@ -173,7 +179,10 @@ export async function getItemContextForMcp(
   opts: ItemContextMcpOptions = {},
   now: Date = new Date(),
 ): Promise<ItemContextMcpResult | { error: 'LEAD_NOT_FOUND' } | null> {
-  const assembled = await assembleItemContext(client, itemId, { omitLeads: true });
+  const [assembled, card] = await Promise.all([
+    assembleItemContext(client, itemId, { omitLeads: true }),
+    readInventoryCard(client, itemId, opts.appOrigin ?? null),
+  ]);
   if (!assembled) return null;
 
   let q = client.from('item_leads').select(LEAD_SNAPSHOT_COLUMNS).eq('inventory_item_id', itemId).order('id', { ascending: true });
@@ -230,6 +239,7 @@ export async function getItemContextForMcp(
   return {
     item_id: itemId,
     item_status: assembled.itemStatus,
+    item: card,
     item_context: assembled.text,
     leads_summary: { total: leads.length, by_peak_stage: byStage, by_status: byStatus, awaiting_us: awaitingUs },
     event_policy: full
